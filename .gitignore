@@ -1,0 +1,11 @@
+# Personal local PC data (profiles, chats, uploads, personal addons, owner flag)
+local-data/
+scratch-audio/
+desktop-app/lib/
+*.bak
+*.log
+# Compiled binaries & runtime DLLs (distributed via ManiFlix-Setup zip / GitHub Release)
+ManiFlix.exe
+Microsoft.Web.WebView2.*.dll
+WebView2Loader.dll
+app-url.txt

@@ -1,0 +1,284 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace ManiFlixDesktop
+{
+    internal static class NativeMethods
+    {
+        [DllImport("dwmapi.dll")]
+        internal static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        internal static void EnableDarkTitleBar(IntPtr hwnd)
+        {
+            try
+            {
+                int useDark = 1;
+                // Windows 11 / Win10 20H1+ (20), fallback older Win10 (19)
+                if (DwmSetWindowAttribute(hwnd, 20, ref useDark, sizeof(int)) != 0)
+                {
+                    DwmSetWindowAttribute(hwnd, 19, ref useDark, sizeof(int));
+                }
+            }
+            catch { }
+        }
+    }
+
+    internal class ManiFlixForm : Form
+    {
+        private readonly WebView2 webView;
+        private readonly string appRoot;
+        private Process bridgeProc;
+        private Process stremioProc;
+        private FormBorderStyle prevBorderStyle = FormBorderStyle.Sizable;
+        private FormWindowState prevWindowState = FormWindowState.Normal;
+        private Rectangle prevBounds;
+        private bool isFullscreen = false;
+
+        public ManiFlixForm()
+        {
+            appRoot = AppDomain.CurrentDomain.BaseDirectory;
+            Text = "ManiFlix";
+            BackColor = Color.FromArgb(12, 12, 11);
+            Width = 1360;
+            Height = 840;
+            MinimumSize = new Size(920, 600);
+            StartPosition = FormStartPosition.CenterScreen;
+
+            try
+            {
+                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            }
+            catch { }
+
+            webView = new WebView2
+            {
+                Dock = DockStyle.Fill,
+                DefaultBackgroundColor = Color.FromArgb(12, 12, 11)
+            };
+            Controls.Add(webView);
+
+            HandleCreated += (s, e) => NativeMethods.EnableDarkTitleBar(Handle);
+            Load += async (s, e) => await InitializeAppAsync();
+            FormClosed += (s, e) => CleanupBackgroundProcesses();
+        }
+
+        private async Task InitializeAppAsync()
+        {
+            try
+            {
+                // 1. Ensure background Stremio streaming engine + ManiFlix local bridge are running
+                await Task.Run(() => EnsureBackgroundServices());
+
+                // 2. Initialize WebView2 with clean app profile & autoplay enabled for sync watch parties
+                string userDataDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ManiFlix",
+                    "WebView2"
+                );
+                Directory.CreateDirectory(userDataDir);
+
+                var envOptions = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required");
+                var env = await CoreWebView2Environment.CreateAsync(null, userDataDir, envOptions);
+                await webView.EnsureCoreWebView2Async(env);
+
+                var settings = webView.CoreWebView2.Settings;
+                settings.AreDefaultContextMenusEnabled = false;
+                settings.AreBrowserAcceleratorKeysEnabled = false;
+                settings.IsStatusBarEnabled = false;
+                settings.IsZoomControlEnabled = false;
+                settings.AreDevToolsEnabled = false;
+                settings.IsSwipeNavigationEnabled = false;
+
+                // Native fullscreen handler when video player enters/exits fullscreen
+                webView.CoreWebView2.ContainsFullScreenElementChanged += (sender, args) =>
+                {
+                    if (webView.CoreWebView2.ContainsFullScreenElement)
+                        EnterFullscreen();
+                    else
+                        ExitFullscreen();
+                };
+
+                // Open external http links (if any) in default system browser, keep ManiFlix inside window
+                webView.CoreWebView2.NewWindowRequested += (sender, args) =>
+                {
+                    args.Handled = true;
+                    if (!string.IsNullOrEmpty(args.Uri) && args.Uri.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try { Process.Start(new ProcessStartInfo(args.Uri) { UseShellExecute = true }); } catch { }
+                    }
+                };
+
+                string targetUrl = ResolveStartUrl();
+                webView.CoreWebView2.Navigate(targetUrl);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "ManiFlix başlatılamadı:\n" + ex.Message,
+                    "ManiFlix",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
+            }
+        }
+
+        private string ResolveStartUrl()
+        {
+            string urlFile = Path.Combine(appRoot, "app-url.txt");
+            if (File.Exists(urlFile))
+            {
+                string raw = File.ReadAllText(urlFile).Trim();
+                if (raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                    raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                {
+                    return raw;
+                }
+            }
+            return "http://127.0.0.1:8765/";
+        }
+
+        private void EnsureBackgroundServices()
+        {
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string stremioDir = Path.Combine(localApp, "Programs", "Stremio");
+            string stremioRuntime = Path.Combine(stremioDir, "stremio-runtime.exe");
+            string stremioServiceDir = Path.Combine(localApp, "Programs", "StremioService");
+            string stremioServiceExe = Path.Combine(stremioServiceDir, "stremio-service.exe");
+            string stremioServiceRuntime = Path.Combine(stremioServiceDir, "stremio-runtime.exe");
+
+            // 1. Start Stremio streaming engine (11470) silently if not already alive
+            if (!IsHttpAlive("http://127.0.0.1:11470/settings"))
+            {
+                if (File.Exists(stremioRuntime) && File.Exists(Path.Combine(stremioDir, "server.js")))
+                {
+                    stremioProc = StartHiddenProcess(stremioRuntime, "server.js", stremioDir);
+                }
+                else if (File.Exists(stremioServiceExe))
+                {
+                    stremioProc = StartHiddenProcess(stremioServiceExe, "", stremioServiceDir);
+                }
+
+                for (int i = 0; i < 16; i++)
+                {
+                    if (IsHttpAlive("http://127.0.0.1:11470/settings")) break;
+                    Thread.Sleep(350);
+                }
+            }
+
+            // 2. Start ManiFlix Bridge (CORS proxy + local PC storage + local static web) if not running
+            if (!IsHttpAlive("http://127.0.0.1:11471/local-api/status"))
+            {
+                string bridgeScript = Path.Combine(appRoot, "host-bridge.js");
+                string nodeExe = File.Exists(stremioRuntime)
+                    ? stremioRuntime
+                    : (File.Exists(stremioServiceRuntime) ? stremioServiceRuntime : "node.exe");
+
+                if (File.Exists(bridgeScript))
+                {
+                    bridgeProc = StartHiddenProcess(nodeExe, "\"" + bridgeScript + "\"", appRoot);
+                    for (int i = 0; i < 14; i++)
+                    {
+                        if (IsHttpAlive("http://127.0.0.1:11471/local-api/status")) break;
+                        Thread.Sleep(250);
+                    }
+                }
+            }
+        }
+
+        private static Process StartHiddenProcess(string fileName, string arguments, string workingDir)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = fileName,
+                    Arguments = arguments,
+                    WorkingDirectory = workingDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                return Process.Start(psi);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool IsHttpAlive(string url)
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.Timeout = 800;
+                req.Method = "GET";
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    return (int)resp.StatusCode >= 200 && (int)resp.StatusCode < 400;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void EnterFullscreen()
+        {
+            if (isFullscreen) return;
+            isFullscreen = true;
+            prevBorderStyle = FormBorderStyle;
+            prevWindowState = WindowState;
+            prevBounds = Bounds;
+            FormBorderStyle = FormBorderStyle.None;
+            WindowState = FormWindowState.Normal;
+            Bounds = Screen.FromControl(this).Bounds;
+            TopMost = true;
+        }
+
+        private void ExitFullscreen()
+        {
+            if (!isFullscreen) return;
+            isFullscreen = false;
+            TopMost = false;
+            FormBorderStyle = prevBorderStyle;
+            WindowState = prevWindowState;
+            if (prevWindowState == FormWindowState.Normal) Bounds = prevBounds;
+        }
+
+        private void CleanupBackgroundProcesses()
+        {
+            try
+            {
+                if (bridgeProc != null && !bridgeProc.HasExited) bridgeProc.Kill();
+            }
+            catch { }
+            try
+            {
+                if (stremioProc != null && !stremioProc.HasExited) stremioProc.Kill();
+            }
+            catch { }
+        }
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        private static void Main()
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new ManiFlixForm());
+        }
+    }
+}
