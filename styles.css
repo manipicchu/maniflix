@@ -294,6 +294,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   overflow: hidden;
 }
 .player-shell video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+.yt-container { position: absolute; inset: 0; z-index: 2; background: #000; }
+.yt-container iframe { width: 100%; height: 100%; border: none; }
 
 /* EMPTY STAGE — minimal logo + direct actions */
 .empty-stage {

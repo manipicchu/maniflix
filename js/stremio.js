@@ -1,4 +1,4 @@
-// Stremio Local Engine + Cinemeta + OpenSubtitles v3 + Addon Protocol Client
+// Stremio Local Engine + Cinemeta + OpenSubtitles v3 + YouTube/Direct URL Parser
 
 const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
 const OPENSUBTITLES_BASE = 'https://opensubtitles-v3.strem.io';
@@ -8,7 +8,7 @@ const STORAGE_SERVER_KEY = 'kinosync_server_url';
 const STORAGE_TUNNEL_KEY = 'kinosync_tunnel_url';
 const STORAGE_ADDONS_KEY = 'kinosync_stream_addons';
 
-// Built-in public Stremio stream addons so friends can host & watch even when Furkan is offline
+// Fast, verified active public stream addons for all friends
 const DEFAULT_PUBLIC_ADDONS = [
   {
     id: 'com.stremio.torrentio.addon',
@@ -16,30 +16,7 @@ const DEFAULT_PUBLIC_ADDONS = [
     transportUrl: 'https://torrentio.strem.fun/manifest.json',
     types: ['movie', 'series'],
   },
-  {
-    id: 'com.linvo.stremio.tpb',
-    name: 'ThePirateBay+',
-    transportUrl: 'https://thepiratebay-plus.strem.fun/manifest.json',
-    types: ['movie', 'series'],
-  },
-  {
-    id: 'org.stremio.pubdomainmovies',
-    name: 'Public Domain Movies',
-    transportUrl: 'https://v3-publicdomainmovies.strem.io/manifest.json',
-    types: ['movie'],
-  },
 ];
-
-export function getConfiguredAddons() {
-  try {
-    const raw = localStorage.getItem(STORAGE_ADDONS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    }
-  } catch {}
-  return DEFAULT_PUBLIC_ADDONS;
-}
 
 export function getServerUrl() {
   return (localStorage.getItem(STORAGE_SERVER_KEY) || 'http://127.0.0.1:11471').replace(/\/+$/, '');
@@ -62,12 +39,48 @@ export function setHostTunnelUrl(url) {
   return clean;
 }
 
-export async function checkEngineAt(baseUrl) {
+export function getConfiguredAddons() {
+  try {
+    const raw = localStorage.getItem(STORAGE_ADDONS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch {}
+  return DEFAULT_PUBLIC_ADDONS;
+}
+
+export function saveConfiguredAddons(addons) {
+  localStorage.setItem(STORAGE_ADDONS_KEY, JSON.stringify(addons));
+  fetch(`${getServerUrl()}/local-api/addons`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ addons }),
+  }).catch(() => {});
+}
+
+export async function syncAddonsFromPcDisk() {
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 900);
+    const res = await fetch(`${getServerUrl()}/local-api/addons`, { signal: ctrl.signal });
+    clearTimeout(t);
+    if (!res.ok) return getConfiguredAddons();
+    const data = await res.json();
+    if (Array.isArray(data.addons) && data.addons.length > 0) {
+      localStorage.setItem(STORAGE_ADDONS_KEY, JSON.stringify(data.addons));
+      return data.addons;
+    }
+  } catch {}
+  return getConfiguredAddons();
+}
+
+export async function checkEngineAt(baseUrl, timeoutMs = 900) {
   const base = (baseUrl || '').replace(/\/+$/, '');
   if (!base) return { online: false, error: 'URL yok' };
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 3500);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     const res = await fetch(`${base}/settings`, { signal: ctrl.signal });
     clearTimeout(timer);
     if (!res.ok) return { online: false, error: `HTTP ${res.status}` };
@@ -82,34 +95,10 @@ export async function checkEngineAt(baseUrl) {
   }
 }
 
-export function saveConfiguredAddons(addons) {
-  localStorage.setItem(STORAGE_ADDONS_KEY, JSON.stringify(addons));
-  // Also persist to local PC disk if host-bridge is running
-  fetch(`${getServerUrl()}/local-api/addons`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ addons }),
-  }).catch(() => {});
-}
-
-export async function syncAddonsFromPcDisk() {
-  try {
-    const res = await fetch(`${getServerUrl()}/local-api/addons`);
-    if (!res.ok) return getConfiguredAddons();
-    const data = await res.json();
-    if (Array.isArray(data.addons) && data.addons.length > 0) {
-      localStorage.setItem(STORAGE_ADDONS_KEY, JSON.stringify(data.addons));
-      return data.addons;
-    }
-  } catch {}
-  return getConfiguredAddons();
-}
-
 export async function checkLocalEngine() {
-  return checkEngineAt(getServerUrl());
+  return checkEngineAt(getServerUrl(), 900);
 }
 
-// Fetch user's stream-capable Stremio addons using Stremio API (credentials stay transient in memory)
 export async function importAddonsFromStremioAccount(email, password) {
   const loginRes = await fetch(`${STREMIO_API}/login`, {
     method: 'POST',
@@ -121,7 +110,6 @@ export async function importAddonsFromStremioAccount(email, password) {
     throw new Error(loginData?.error?.message || 'Stremio girişi başarısız.');
   }
   const authKey = loginData.result.authKey;
-
   const colRes = await fetch(`${STREMIO_API}/addonCollectionGet`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -135,37 +123,19 @@ export async function importAddonsFromStremioAccount(email, password) {
   for (const item of rawAddons) {
     const m = item.manifest;
     const url = item.transportUrl;
-    if (!m || !url || seen.has(url)) continue;
-    const resources = m.resources || [];
-    const hasStream = resources.some((r) => r === 'stream' || (typeof r === 'object' && r.name === 'stream'));
+    if (!m || !url || seen.has(url) || !url.startsWith('https://')) continue;
+    const hasStream = (m.resources || []).some((r) => r === 'stream' || (typeof r === 'object' && r.name === 'stream'));
     if (!hasStream) continue;
-    // Skip dead legacy/http-only addons that cannot work on HTTPS GitHub Pages
-    if (!url.startsWith('https://')) continue;
     seen.add(url);
-    streamAddons.push({
-      id: m.id,
-      name: m.name || m.id,
-      transportUrl: url,
-      types: m.types || ['movie', 'series'],
-    });
+    streamAddons.push({ id: m.id, name: m.name || m.id, transportUrl: url, types: m.types || ['movie', 'series'] });
   }
-
-  const existing = getConfiguredAddons();
-  const merged = [...existing];
-  for (const a of streamAddons) {
-    if (!merged.some((x) => x.transportUrl === a.transportUrl)) {
-      merged.push(a);
-    }
-  }
-  saveConfiguredAddons(merged);
-  return { imported: streamAddons.length, total: merged.length, addons: merged };
+  saveConfiguredAddons(streamAddons);
+  return { imported: streamAddons.length, total: streamAddons.length, addons: streamAddons };
 }
 
 export async function addCustomAddonUrl(manifestUrl) {
   let clean = manifestUrl.trim();
-  if (!clean.endsWith('/manifest.json')) {
-    clean = clean.replace(/\/+$/, '') + '/manifest.json';
-  }
+  if (!clean.endsWith('/manifest.json')) clean = clean.replace(/\/+$/, '') + '/manifest.json';
   const res = await fetch(clean);
   if (!res.ok) throw new Error(`Manifest alınamadı (HTTP ${res.status})`);
   const manifest = await res.json();
@@ -190,7 +160,7 @@ export function removeConfiguredAddon(transportUrl) {
 // Cinemeta Catalog & Meta
 export async function fetchPopularCatalog(type = 'movie') {
   const res = await fetch(`${CINEMETA_BASE}/catalog/${type}/top.json`);
-  if (!res.ok) throw new Error('Cinemeta katalog alınamadı');
+  if (!res.ok) throw new Error('Katalog alınamadı');
   const data = await res.json();
   return (data.metas || []).slice(0, 36);
 }
@@ -206,12 +176,11 @@ export async function searchCatalog(type = 'movie', query = '') {
 
 export async function fetchMeta(type, id) {
   const res = await fetch(`${CINEMETA_BASE}/meta/${type}/${encodeURIComponent(id)}.json`);
-  if (!res.ok) throw new Error('İçerik detayı alınamadı');
+  if (!res.ok) throw new Error('Detay alınamadı');
   const data = await res.json();
   return data.meta;
 }
 
-// Query all configured Stremio stream addons in parallel
 export async function fetchStreamsForVideo(type, videoId) {
   const addons = getConfiguredAddons().filter((a) => !a.types || a.types.includes(type));
   if (!addons.length) return { streams: [], noAddons: true };
@@ -221,27 +190,28 @@ export async function fetchStreamsForVideo(type, videoId) {
       const base = addon.transportUrl.replace(/\/manifest\.json$/i, '');
       const url = `${base}/stream/${type}/${encodeURIComponent(videoId)}.json`;
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 8000);
+      const timer = setTimeout(() => ctrl.abort(), 7000);
       const res = await fetch(url, { signal: ctrl.signal });
       clearTimeout(timer);
       if (!res.ok) return [];
       const data = await res.json();
       return (data.streams || [])
         .filter((s) => s.infoHash || s.url)
-        .map((s) => ({
-          ...s,
-          addonName: addon.name,
-        }));
+        .map((s) => ({ ...s, addonName: addon.name }));
     } catch {
       return [];
     }
   });
 
   const results = await Promise.all(tasks);
-  return { streams: results.flat(), noAddons: false };
+  const extractSeeders = (s) => {
+    const m = String(s.title || s.description || '').match(/👤\s*(\d+)/);
+    return m ? parseInt(m[1], 10) : 0;
+  };
+  const sorted = results.flat().sort((a, b) => extractSeeders(b) - extractSeeders(a));
+  return { streams: sorted, noAddons: false };
 }
 
-// OpenSubtitles v3 automatic subtitle lookup (prioritizing Turkish & English)
 export async function fetchSubtitles(type, videoId) {
   if (!type || !videoId) return [];
   try {
@@ -255,69 +225,29 @@ export async function fetchSubtitles(type, videoId) {
       if (l === 'eng' || l === 'en') return 1;
       return 2;
     };
-    return subs
-      .filter((s) => s.url)
-      .sort((a, b) => rank(a.lang) - rank(b.lang))
-      .slice(0, 40);
+    return subs.filter((s) => s.url).sort((a, b) => rank(a.lang) - rank(b.lang)).slice(0, 40);
   } catch {
     return [];
   }
 }
 
-// Parse user-pasted magnet, infoHash, Stremio URL, or direct HTTP stream
+export function extractYouTubeId(input) {
+  const m = String(input || '').match(
+    /(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/|live\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/
+  );
+  return m ? m[1] : null;
+}
+
 export function parseDirectInput(rawInput, customTitle = '', customFileIdx = '') {
   const input = rawInput.trim();
-  if (!input) throw new Error('Lütfen bir link veya magnet yapıştır.');
+  if (!input) throw new Error('Lütfen bir link yapıştır.');
 
-  // 1. Magnet link
-  if (input.toLowerCase().startsWith('magnet:?')) {
-    const xtMatch = input.match(/btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})/i);
-    if (!xtMatch) throw new Error('Geçerli bir magnet infoHash bulunamadı.');
-    const infoHash = xtMatch[1].toLowerCase();
-    const trackers = [];
-    const trRegex = /[?&]tr=([^&]+)/gi;
-    let m;
-    while ((m = trRegex.exec(input)) !== null) {
-      trackers.push('tracker:' + decodeURIComponent(m[1]));
-    }
-    const dnMatch = input.match(/[?&]dn=([^&]+)/i);
-    const title = customTitle || (dnMatch ? decodeURIComponent(dnMatch[1].replace(/\+/g, ' ')) : `Magnet (${infoHash.slice(0, 8)})`);
+  // 1. YouTube link (instant, works for everyone without Stremio!)
+  const ytId = extractYouTubeId(input);
+  if (ytId) {
     return {
-      title,
-      infoHash,
-      fileIdx: customFileIdx !== '' ? Number(customFileIdx) : null,
-      sources: trackers,
-      url: null,
-    };
-  }
-
-  // 2. Local Stremio server URL: http://127.0.0.1:11470/<infoHash>/<fileIdx>
-  const localMatch = input.match(/\/([a-fA-F0-9]{40})\/(\d+)/);
-  if (localMatch) {
-    return {
-      title: customTitle || `Stremio Yayını (${localMatch[1].slice(0, 8)})`,
-      infoHash: localMatch[1].toLowerCase(),
-      fileIdx: Number(localMatch[2]),
-      sources: [],
-      url: null,
-    };
-  }
-
-  // 3. Raw 40-char infoHash
-  if (/^[a-fA-F0-9]{40}$/.test(input)) {
-    return {
-      title: customTitle || `Torrent (${input.slice(0, 8)})`,
-      infoHash: input.toLowerCase(),
-      fileIdx: customFileIdx !== '' ? Number(customFileIdx) : null,
-      sources: [],
-      url: null,
-    };
-  }
-
-  // 4. Direct HTTP/HTTPS URL (MP4, MKV, M3U8, Debrid link)
-  if (/^https?:\/\//i.test(input)) {
-    return {
-      title: customTitle || 'Direkt Yayın',
+      title: customTitle || 'YouTube',
+      youtubeId: ytId,
       infoHash: null,
       fileIdx: null,
       sources: [],
@@ -325,22 +255,65 @@ export function parseDirectInput(rawInput, customTitle = '', customFileIdx = '')
     };
   }
 
-  throw new Error('Desteklenmeyen format. Magnet, Stremio linki, 40 haneli InfoHash veya HTTP(S) video linki gir.');
+  // 2. Magnet link
+  if (input.toLowerCase().startsWith('magnet:?')) {
+    const xtMatch = input.match(/btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})/i);
+    if (!xtMatch) throw new Error('Geçerli magnet infoHash bulunamadı.');
+    const infoHash = xtMatch[1].toLowerCase();
+    const trackers = [];
+    const trRegex = /[?&]tr=([^&]+)/gi;
+    let m;
+    while ((m = trRegex.exec(input)) !== null) trackers.push('tracker:' + decodeURIComponent(m[1]));
+    const dnMatch = input.match(/[?&]dn=([^&]+)/i);
+    const title = customTitle || (dnMatch ? decodeURIComponent(dnMatch[1].replace(/\+/g, ' ')) : `Magnet (${infoHash.slice(0, 8)})`);
+    return { title, infoHash, fileIdx: customFileIdx !== '' ? Number(customFileIdx) : null, sources: trackers, url: null };
+  }
+
+  // 3. Local Stremio URL
+  const localMatch = input.match(/\/([a-fA-F0-9]{40})\/(\d+)/);
+  if (localMatch) {
+    return { title: customTitle || 'Stremio Yayını', infoHash: localMatch[1].toLowerCase(), fileIdx: Number(localMatch[2]), sources: [], url: null };
+  }
+
+  // 4. Raw 40-char infoHash
+  if (/^[a-fA-F0-9]{40}$/.test(input)) {
+    return { title: customTitle || `Torrent (${input.slice(0, 8)})`, infoHash: input.toLowerCase(), fileIdx: customFileIdx !== '' ? Number(customFileIdx) : null, sources: [], url: null };
+  }
+
+  // 5. Direct HTTP/HTTPS video URL (MP4, M3U8, Debrid, Jellyfin, etc.)
+  if (/^https?:\/\//i.test(input)) {
+    return { title: customTitle || 'Direkt Yayın', infoHash: null, fileIdx: null, sources: [], url: input };
+  }
+
+  throw new Error('Desteklenmeyen link. YouTube, Magnet, Stremio linki veya direkt video URL gir.');
 }
 
-// Register torrent engine on target Stremio server (local or Host's Cloudflare tunnel) & resolve exact video fileIdx
+function pickBestVideoFileIdx(files) {
+  if (!Array.isArray(files) || !files.length) return 0;
+  const videoExts = /\.(mp4|mkv|avi|mov|webm|m4v|ts)$/i;
+  let bestIdx = 0;
+  let bestScore = -1;
+  files.forEach((f, idx) => {
+    const name = f.name || f.path || '';
+    const isVid = videoExts.test(name) && !/sample/i.test(name);
+    const score = (isVid ? 1e15 : 0) + (f.length || 0);
+    if (score > bestScore) { bestScore = score; bestIdx = idx; }
+  });
+  return bestIdx;
+}
+
 export async function prepareMediaPlayback(media, preferMode = 'hls', engineBaseOverride = null) {
+  if (media.youtubeId) {
+    return { isYouTube: true, youtubeId: media.youtubeId, statsUrl: null };
+  }
+
   const base = (engineBaseOverride || getServerUrl()).replace(/\/+$/, '');
 
   if (media.infoHash) {
     const ih = media.infoHash.toLowerCase();
     const body = {};
     if (media.sources && media.sources.length) {
-      body.peerSearch = {
-        sources: media.sources,
-        min: 40,
-        max: 200,
-      };
+      body.peerSearch = { sources: media.sources, min: 40, max: 200 };
     }
 
     const createRes = await fetch(`${base}/${ih}/create`, {
@@ -348,34 +321,31 @@ export async function prepareMediaPlayback(media, preferMode = 'hls', engineBase
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    if (!createRes.ok) throw new Error(`Yerel Stremio torrent motoru başlatılamadı (HTTP ${createRes.status})`);
-    const engineData = await createRes.json();
+    if (!createRes.ok) throw new Error(`Stremio motoru yanıt vermedi (HTTP ${createRes.status})`);
+    let engineData = await createRes.json();
 
     let fileIdx = media.fileIdx;
     if (fileIdx === null || fileIdx === undefined || Number.isNaN(Number(fileIdx))) {
-      const files = engineData.files || [];
-      if (!files.length) {
-        fileIdx = 0;
-      } else {
-        // Pick largest video file automatically
-        const videoExts = /\.(mp4|mkv|avi|mov|webm|m4v|ts)$/i;
-        let bestIdx = 0;
-        let bestLen = -1;
-        files.forEach((f, idx) => {
-          const isVid = videoExts.test(f.name || f.path || '');
-          const score = (isVid ? 1e15 : 0) + (f.length || 0);
-          if (score > bestLen) {
-            bestLen = score;
-            bestIdx = idx;
+      // Wait briefly for torrent metadata if files list isn't populated yet
+      let files = engineData.files || [];
+      for (let tries = 0; tries < 8 && !files.length; tries++) {
+        await new Promise((r) => setTimeout(r, 700));
+        try {
+          const stRes = await fetch(`${base}/${ih}/stats.json`);
+          if (stRes.ok) {
+            const st = await stRes.json();
+            if (Array.isArray(st.files) && st.files.length) { files = st.files; break; }
           }
-        });
-        fileIdx = bestIdx;
+        } catch {}
       }
+      fileIdx = pickBestVideoFileIdx(files);
     }
 
     const directUrl = `${base}/${ih}/${fileIdx}`;
-    const hlsUrl = `${base}/${ih}/${fileIdx}/master.m3u8`;
+    const localRaw = `http://127.0.0.1:11470/${ih}/${fileIdx}`;
+    const hlsUrl = `${base}/hlsv2/mf-${ih.slice(0, 12)}-${fileIdx}/master.m3u8?mediaURL=${encodeURIComponent(localRaw)}&maxAudioChannels=2`;
     return {
+      isYouTube: false,
       resolvedFileIdx: fileIdx,
       directUrl,
       hlsUrl,
@@ -389,27 +359,15 @@ export async function prepareMediaPlayback(media, preferMode = 'hls', engineBase
     const isAlreadyHls = /\.m3u8(\?|$)/i.test(media.url);
     const isLikelyNative = /\.(mp4|webm|m4v)(\?|$)/i.test(media.url);
     if (isAlreadyHls) {
-      return {
-        directUrl: media.url,
-        hlsUrl: media.url,
-        playUrl: media.url,
-        isHls: true,
-        statsUrl: null,
-      };
+      return { isYouTube: false, directUrl: media.url, hlsUrl: media.url, playUrl: media.url, isHls: true, statsUrl: null };
     }
-    const convertId = 'ks-' + Math.abs(hashCode(media.url));
+    const convertId = 'mf-' + Math.abs(hashCode(media.url));
     const hlsUrl = `${base}/hlsv2/${convertId}/master.m3u8?mediaURL=${encodeURIComponent(media.url)}&maxAudioChannels=2`;
     const useDirect = preferMode === 'direct' || isLikelyNative;
-    return {
-      directUrl: media.url,
-      hlsUrl,
-      playUrl: useDirect ? media.url : hlsUrl,
-      isHls: !useDirect,
-      statsUrl: null,
-    };
+    return { isYouTube: false, directUrl: media.url, hlsUrl, playUrl: useDirect ? media.url : hlsUrl, isHls: !useDirect, statsUrl: null };
   }
 
-  throw new Error('Oynatılabilir medya kaynağı bulunamadı.');
+  throw new Error('Oynatılabilir kaynak bulunamadı.');
 }
 
 export function buildVttSubtitleUrl(subUrl, offsetMs = 0, engineBaseOverride = null) {
@@ -430,8 +388,6 @@ export async function fetchStreamStats(statsUrl) {
 
 function hashCode(str) {
   let h = 0;
-  for (let i = 0; i < str.length; i++) {
-    h = (Math.imul(31, h) + str.charCodeAt(i)) | 0;
-  }
+  for (let i = 0; i < str.length; i++) h = (Math.imul(31, h) + str.charCodeAt(i)) | 0;
   return h;
 }

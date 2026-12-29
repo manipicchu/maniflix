@@ -38,14 +38,12 @@ import {
 import { RoomSync, MAIN_ROOM_CODE, normalizeRoomCode } from './sync.js';
 import { CinemaPlayer } from './player.js';
 import { PrankAdPlayer, pickRandomAdId } from './ads.js';
-import { KurtArenaGame } from './arena.js';
 
 const $ = (id) => document.getElementById(id);
 
 const els = {
   splashScreen: $('splashScreen'),
   splashBar: $('splashBar'),
-  splashCaption: $('splashCaption'),
 
   workspace: $('workspace'),
   presenceDot: $('presenceDot'),
@@ -53,7 +51,7 @@ const els = {
   stremioStatusBtn: $('stremioStatusBtn'),
   engineDot: $('engineDot'),
   engineStatusText: $('engineStatusText'),
-  toggleArenaBtn: $('toggleArenaBtn'),
+  shareScreenBtn: $('shareScreenBtn'),
   openCatalogBtn: $('openCatalogBtn'),
   openProfileBtn: $('openProfileBtn'),
   topbarAvatar: $('topbarAvatar'),
@@ -62,24 +60,14 @@ const els = {
 
   playerShell: $('playerShell'),
   videoEl: $('videoEl'),
+  ytPlayerContainer: $('ytPlayerContainer'),
   reactionLayer: $('reactionLayer'),
   subtitleOverlay: $('subtitleOverlay'),
   prankAdOverlay: $('prankAdOverlay'),
-  arenaStage: $('arenaStage'),
-  arenaCanvas: $('arenaCanvas'),
-  arenaCrosshair: $('arenaCrosshair'),
-  arenaDmgVignette: $('arenaDmgVignette'),
-  arenaKillFeed: $('arenaKillFeed'),
-  arenaBanner: $('arenaBanner'),
-  arenaExitBtn: $('arenaExitBtn'),
-  arenaLockPrompt: $('arenaLockPrompt'),
-  arenaHpVal: $('arenaHpVal'),
-  arenaModeLabel: $('arenaModeLabel'),
-  arenaScoreVal: $('arenaScoreVal'),
   emptyStage: $('emptyStage'),
-  emptyArenaBtn: $('emptyArenaBtn'),
   emptyBrowseBtn: $('emptyBrowseBtn'),
   emptyPasteBtn: $('emptyPasteBtn'),
+  emptyShareBtn: $('emptyShareBtn'),
   playerBanner: $('playerBanner'),
   playerBannerText: $('playerBannerText'),
   currentTimeLabel: $('currentTimeLabel'),
@@ -133,6 +121,10 @@ const els = {
   remoteLockToggle: $('remoteLockToggle'),
   autoPauseBufferToggle: $('autoPauseBufferToggle'),
   memberList: $('memberList'),
+
+  firstNameModal: $('firstNameModal'),
+  firstNameForm: $('firstNameForm'),
+  firstNameInput: $('firstNameInput'),
 
   profileModal: $('profileModal'),
   profilePreviewAvatar: $('profilePreviewAvatar'),
@@ -212,6 +204,7 @@ const state = {
   pendingPhotoDataUrl: '',
   pendingPhotoName: '',
   currentMedia: null,
+  currentLoadId: null,
   currentPlayback: null,
   currentSubtitle: null,
   availableSubtitles: [],
@@ -222,6 +215,8 @@ const state = {
   selectedVideoId: null,
   selectedSeason: 1,
   wasPlayingBeforeAd: false,
+  isSharingScreen: false,
+  viewingRemoteScreen: false,
 };
 
 // ---- UTILITIES ----
@@ -230,7 +225,7 @@ function toast(msg, kind = '') {
   el.className = `toast ${kind}`;
   el.textContent = msg;
   els.toastStack.appendChild(el);
-  setTimeout(() => el.remove(), 3600);
+  setTimeout(() => el.remove(), 3400);
 }
 
 function escapeText(s) {
@@ -249,23 +244,16 @@ function formatTime(sec) {
 
 function openModal(id) { $(id)?.classList.remove('hidden'); }
 function closeModal(id) { $(id)?.classList.add('hidden'); }
-
-function getCurrentRoomKey() {
-  return sync.roomCode ? sync.roomCode.toLowerCase() : 'solo';
-}
+function getCurrentRoomKey() { return sync.roomCode ? sync.roomCode.toLowerCase() : 'solo'; }
 
 function renderAvatarInto(el, profileOrMember) {
   const name = profileOrMember?.name || profileOrMember?.author || '?';
   const initial = name.trim()[0]?.toUpperCase() || '?';
   const color = profileOrMember?.color || '#d92027';
   const imgSrc = profileOrMember?.avatarDataUrl || resolveLocalMediaUrl(profileOrMember?.avatarUrl);
-
   el.style.background = color;
-  if (imgSrc) {
-    el.innerHTML = `<img src="${escapeText(imgSrc)}" alt="" />`;
-  } else {
-    el.textContent = initial;
-  }
+  if (imgSrc) el.innerHTML = `<img src="${escapeText(imgSrc)}" alt="" />`;
+  else el.textContent = initial;
 }
 
 function openPhotoLightbox(src, caption = '') {
@@ -275,7 +263,7 @@ function openPhotoLightbox(src, caption = '') {
   els.photoLightbox.classList.remove('hidden');
 }
 
-// ---- CHAT RENDERING & LOCAL PERSISTENCE ----
+// ---- CHAT & REACTIONS ----
 function appendSystemMsg(text) {
   const div = document.createElement('div');
   div.className = 'sys-msg';
@@ -299,7 +287,7 @@ function renderChatMessageEl(msg) {
   const meta = document.createElement('div');
   meta.className = 'chat-meta';
   meta.innerHTML = `<span class="chat-author"></span><span class="chat-time">${timeStr}</span>`;
-  meta.querySelector('.chat-author').textContent = msg.author || 'İzleyici';
+  meta.querySelector('.chat-author').textContent = msg.author || 'Misafir';
   body.appendChild(meta);
 
   if (msg.text) {
@@ -314,9 +302,9 @@ function renderChatMessageEl(msg) {
     const img = document.createElement('img');
     img.className = 'chat-photo';
     img.src = photoSrc;
-    img.alt = 'Sohbet fotoğrafı';
+    img.alt = 'Fotoğraf';
     img.loading = 'lazy';
-    img.addEventListener('click', () => openPhotoLightbox(photoSrc, `${msg.author || 'İzleyici'} · ${timeStr}`));
+    img.addEventListener('click', () => openPhotoLightbox(photoSrc, `${msg.author || ''} · ${timeStr}`));
     body.appendChild(img);
   }
 
@@ -328,9 +316,7 @@ function renderChatMessageEl(msg) {
 
 async function handleChatMessage(msg, shouldPersist = true) {
   renderChatMessageEl(msg);
-  if (shouldPersist) {
-    await persistChatMessage(getCurrentRoomKey(), msg);
-  }
+  if (shouldPersist) await persistChatMessage(getCurrentRoomKey(), msg);
 }
 
 async function reloadRoomChatHistory() {
@@ -362,7 +348,6 @@ function clearPendingPhoto() {
 }
 
 function spawnReaction(emoji, senderId = null) {
-  // Burst above sender's bottom-center avatar (Hyperbeam style)
   const seat = senderId
     ? els.dockAvatars.querySelector(`.seat-tile[data-member-id="${CSS.escape(senderId)}"]`)
     : els.dockAvatars.querySelector('.seat-tile');
@@ -383,9 +368,7 @@ function spawnReaction(emoji, senderId = null) {
 
 function spawnTungRain({ text, author, color }) {
   const phrase = String(text || 'TUNG TUNG TUNG SAHUR 🪵').trim();
-  appendSystemMsg(`🪵 ${author || 'İzleyici'}: /tung ${phrase}`);
-
-  // Short playful wooden "tung" audio knock
+  appendSystemMsg(`🪵 ${author || 'Misafir'}: /tung ${phrase}`);
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (AC) {
@@ -397,20 +380,17 @@ function spawnTungRain({ text, author, color }) {
         const f = idx === 2 ? 290 : 230;
         osc.frequency.setValueAtTime(f, ctx.currentTime + offset);
         osc.frequency.exponentialRampToValueAtTime(f * 0.45, ctx.currentTime + offset + 0.11);
-        gain.gain.setValueAtTime(0.16, ctx.currentTime + offset);
+        gain.gain.setValueAtTime(0.15, ctx.currentTime + offset);
         gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + offset + 0.12);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(ctx.currentTime + offset);
-        osc.stop(ctx.currentTime + offset + 0.13);
+        osc.connect(gain); gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + offset); osc.stop(ctx.currentTime + offset + 0.13);
       });
       setTimeout(() => { try { ctx.close(); } catch {} }, 800);
     }
   } catch {}
 
   const palette = [color || '#ffdf4d', '#ffffff', '#ff6b6b', '#ffd166', '#6ee7b7', '#93c5fd'];
-  const count = 12;
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; i < 12; i++) {
     setTimeout(() => {
       const el = document.createElement('div');
       el.className = 'tung-drop';
@@ -433,7 +413,7 @@ function setBanner(visible, text = '') {
   if (text) els.playerBannerText.textContent = text;
 }
 
-// ---- PROFILES (LOCAL PC STORAGE) ----
+// ---- PROFILES (NEVER HARDCODE "FURKAN" FOR FRIENDS!) ----
 function applyActiveProfile(profile) {
   state.activeProfile = profile;
   if (!profile) return;
@@ -449,7 +429,6 @@ function fillProfileEditor(profile) {
   els.profileBioInput.value = profile?.bio || '';
   state.draftColor = profile?.color || '#d92027';
   state.draftAvatarDataUrl = profile?.avatarDataUrl || resolveLocalMediaUrl(profile?.avatarUrl) || '';
-
   els.profileColorSwatches.querySelectorAll('.swatch').forEach((sw) => {
     sw.classList.toggle('active', sw.dataset.color === state.draftColor);
   });
@@ -458,7 +437,7 @@ function fillProfileEditor(profile) {
 
 function updateProfilePreview() {
   renderAvatarInto(els.profilePreviewAvatar, {
-    name: els.profileNameInput.value || 'M',
+    name: els.profileNameInput.value || '?',
     color: state.draftColor,
     avatarDataUrl: state.draftAvatarDataUrl,
   });
@@ -466,27 +445,22 @@ function updateProfilePreview() {
 
 function renderSavedProfilesList() {
   const { profiles, activeProfileId } = state.profilesStore;
-  els.profileStorageLabel.textContent = isPcDiskStorageActive()
-    ? 'PC diski: local-data/profiles.json'
-    : 'Tarayıcı yerel depolaması';
-
+  els.profileStorageLabel.textContent = sync.isOwner && isPcDiskStorageActive() ? 'local-data/profiles.json' : '';
   if (!profiles.length) {
-    els.savedProfilesList.innerHTML = '<div class="muted-note">Henüz kayıtlı profil yok.</div>';
+    els.savedProfilesList.innerHTML = '<div class="muted-note">Kayıtlı profil yok.</div>';
     return;
   }
-
   els.savedProfilesList.innerHTML = '';
   profiles.forEach((p) => {
     const row = document.createElement('div');
     row.className = `saved-profile-row${p.id === activeProfileId ? ' active' : ''}`;
-
     const left = document.createElement('div');
     left.className = 'saved-profile-left';
     const av = document.createElement('div');
     av.className = 'avatar sm';
     renderAvatarInto(av, p);
     const txt = document.createElement('div');
-    txt.innerHTML = `<div class="member-name">${escapeText(p.name)}</div><div class="member-sub">${escapeText(p.bio || 'Kayıtlı profil')}</div>`;
+    txt.innerHTML = `<div class="member-name">${escapeText(p.name)}</div><div class="member-sub">${escapeText(p.bio || '')}</div>`;
     left.appendChild(av);
     left.appendChild(txt);
 
@@ -502,17 +476,9 @@ function renderSavedProfilesList() {
         applyActiveProfile(chosen);
         fillProfileEditor(chosen);
         renderSavedProfilesList();
-        toast(`Aktif profil: ${p.name}`, 'ok');
       });
       actions.appendChild(useBtn);
-    } else {
-      const editBtn = document.createElement('button');
-      editBtn.className = 'btn quiet sm';
-      editBtn.textContent = 'Düzenle';
-      editBtn.addEventListener('click', () => fillProfileEditor(p));
-      actions.appendChild(editBtn);
     }
-
     if (profiles.length > 1) {
       const delBtn = document.createElement('button');
       delBtn.className = 'btn-inline danger';
@@ -520,35 +486,54 @@ function renderSavedProfilesList() {
       delBtn.addEventListener('click', async () => {
         state.profilesStore = await deleteProfile(p.id);
         const active = state.profilesStore.profiles.find((x) => x.id === state.profilesStore.activeProfileId) || state.profilesStore.profiles[0];
-        if (active) {
-          applyActiveProfile(active);
-          fillProfileEditor(active);
-        }
+        if (active) { applyActiveProfile(active); fillProfileEditor(active); }
         renderSavedProfilesList();
-        toast('Profil silindi.');
       });
       actions.appendChild(delBtn);
     }
-
     row.appendChild(left);
     row.appendChild(actions);
     els.savedProfilesList.appendChild(row);
   });
 }
 
+function promptForFirstName() {
+  return new Promise((resolve) => {
+    openModal('firstNameModal');
+    setTimeout(() => els.firstNameInput.focus(), 60);
+    const onSubmit = async (e) => {
+      e.preventDefault();
+      const name = els.firstNameInput.value.trim();
+      if (!name) return;
+      els.firstNameForm.removeEventListener('submit', onSubmit);
+      closeModal('firstNameModal');
+      const colors = ['#d92027', '#e5a93c', '#5b8fb9', '#4e9a75', '#a67c52', '#8b6f9e'];
+      const color = colors[Math.floor(Math.random() * colors.length)];
+      const created = await saveProfile({ name, bio: '', color });
+      state.profilesStore = created.store;
+      resolve(created.profile);
+    };
+    els.firstNameForm.addEventListener('submit', onSubmit);
+  });
+}
+
 async function initProfiles() {
   state.profilesStore = await loadProfiles();
-  if (!state.profilesStore.profiles.length) {
-    const created = await saveProfile({
-      name: localStorage.getItem('kinosync_nick') || 'Furkan',
-      bio: 'Sunucu sahibi',
-      color: '#d92027',
-    });
-    state.profilesStore = created.store;
-  }
-  const active =
+  let active =
     state.profilesStore.profiles.find((p) => p.id === state.profilesStore.activeProfileId) ||
     state.profilesStore.profiles[0];
+
+  if (!active) {
+    if (isOwnerPc()) {
+      const created = await saveProfile({ name: 'Furkan', bio: '', color: '#d92027' });
+      state.profilesStore = created.store;
+      active = created.profile;
+    } else {
+      // Ask friend for their own name so nobody gets called "Furkan"!
+      active = await promptForFirstName();
+    }
+  }
+
   applyActiveProfile(active);
   fillProfileEditor(active);
   renderSavedProfilesList();
@@ -566,9 +551,7 @@ function getEffectiveEngineBase() {
 function updateEngineBadge() {
   if (state.localEngineOnline) {
     els.engineDot.className = 'dot online';
-    els.engineStatusText.textContent = sync.hostTunnelUrl
-      ? `Stremio ${state.localEngineVersion} · Tünel`
-      : `Stremio ${state.localEngineVersion}`;
+    els.engineStatusText.textContent = `Stremio ${state.localEngineVersion}`;
   } else if (sync.role === 'guest' && sync.hostTunnelUrl) {
     els.engineDot.className = 'dot online';
     els.engineStatusText.textContent = 'Host sunucusu';
@@ -578,19 +561,13 @@ function updateEngineBadge() {
   }
 }
 
-function updateAddonChecklist() {
-  // Kept for settings refresh hooks
-}
-
 function updateStorageStatusUI() {
-  // Never expose local paths, server IP, or settings icon to non-owner guests!
   els.openSettingsBtn.classList.toggle('hidden', !sync.isOwner);
   els.stremioStatusBtn.classList.toggle('hidden', !sync.isOwner);
   els.chatStorageFoot.classList.toggle('hidden', !sync.isOwner);
   if (sync.isOwner && isPcDiskStorageActive()) {
-    const p = getPcStoragePath();
-    els.chatStorageFoot.textContent = `PC kaydı: local-data`;
-    els.pcStoragePathNote.textContent = `Klasör: ${p}`;
+    els.chatStorageFoot.textContent = 'PC kaydı aktif';
+    els.pcStoragePathNote.textContent = `Klasör: ${getPcStoragePath()}`;
   }
 }
 
@@ -606,9 +583,7 @@ function updatePresenceUI() {
 }
 
 function updateRemoteUI() {
-  // Secret Prank Ad button ONLY visible on Furkan's PC (local-data/owner.flag)
   els.hostPrankAdBtn.classList.toggle('hidden', !sync.isOwner);
-
   const btn = els.remoteControlBtn;
   const label = els.remoteBtnLabel;
   if (sync.role === 'solo') {
@@ -630,8 +605,49 @@ function updateRemoteUI() {
   }
 }
 
-// ---- PLAYER INSTANCE ----
-const player = new CinemaPlayer(els.videoEl, els.subtitleOverlay, {
+// ---- SCREEN / TAB SHARE (Google / any website at 1080p 60fps P2P) ----
+async function toggleScreenShare() {
+  if (state.isSharingScreen) {
+    sync.stopScreenShare(false);
+    state.isSharingScreen = false;
+    els.shareScreenBtn.textContent = 'Ekran paylaş';
+    els.videoEl.srcObject = null;
+    els.videoEl.muted = false;
+    els.npTitle.textContent = 'ManiFlix';
+    els.npMeta.textContent = '';
+    els.emptyStage.classList.remove('hidden');
+    toast('Ekran paylaşımı durduruldu.');
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
+      audio: true,
+    });
+    state.isSharingScreen = true;
+    state.currentMedia = null;
+    player.destroyHls();
+    player.destroyYouTube();
+    els.emptyStage.classList.add('hidden');
+    els.videoEl.classList.remove('hidden');
+    els.videoEl.srcObject = stream;
+    els.videoEl.muted = true; // avoid self echo
+    els.videoEl.play().catch(() => {});
+    els.npTitle.textContent = 'Canlı Ekran Paylaşımı';
+    els.npMeta.textContent = `${sync.nickname} paylaşıyor`;
+    els.shareScreenBtn.textContent = 'Paylaşımı durdur';
+    sync.startScreenShare(stream);
+
+    stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+      if (state.isSharingScreen) toggleScreenShare();
+    });
+  } catch {
+    // user cancelled picker
+  }
+}
+
+// ---- PLAYER & PRANK AD ----
+const player = new CinemaPlayer(els.videoEl, els.ytPlayerContainer, els.subtitleOverlay, {
   onTimeUpdate: (cur, dur) => {
     els.currentTimeLabel.textContent = formatTime(cur);
     els.durationLabel.textContent = formatTime(dur);
@@ -639,7 +655,7 @@ const player = new CinemaPlayer(els.videoEl, els.subtitleOverlay, {
       els.seekSlider.max = dur;
       els.seekSlider.value = cur;
     }
-    if (els.videoEl.buffered.length > 0 && dur > 0) {
+    if (player.activeEngine === 'video' && els.videoEl.buffered.length > 0 && dur > 0) {
       const end = els.videoEl.buffered.end(els.videoEl.buffered.length - 1);
       els.seekBuffer.style.width = `${Math.min(100, (end / dur) * 100)}%`;
     }
@@ -649,6 +665,7 @@ const player = new CinemaPlayer(els.videoEl, els.subtitleOverlay, {
     els.pauseIcon.classList.toggle('hidden', !isPlaying);
   },
   onUserAction: (action, pState) => {
+    if (state.isSharingScreen || state.viewingRemoteScreen) return;
     if (!sync.canControlPlayback()) {
       const holder = sync.getControllerMember();
       toast(holder ? `Kumanda ${holder.name} kullanıcısında.` : 'Kumanda sende değil.', 'err');
@@ -671,54 +688,17 @@ const player = new CinemaPlayer(els.videoEl, els.subtitleOverlay, {
       els.audioTrackSelect.classList.add('hidden');
     }
   },
-  onAutoplayBlocked: () => {
-    setBanner(true, 'Oynatmak için oynat tuşuna bas');
-  },
-  onError: (msg) => {
-    setBanner(false);
-    toast(msg, 'err');
-  },
+  onAutoplayBlocked: () => setBanner(true, 'Oynatmak için oynat tuşuna bas'),
+  onError: (msg) => { setBanner(false); toast(msg, 'err'); },
 });
 
-// ---- KURT ARENA 2.0 (THREE.JS 3D QUAKE x WOLFTEAM) ----
-const arenaGame = new KurtArenaGame(
-  els.arenaCanvas,
-  {
-    hpVal: els.arenaHpVal,
-    modeLabel: els.arenaModeLabel,
-    scoreVal: els.arenaScoreVal,
-    killFeed: els.arenaKillFeed,
-    banner: els.arenaBanner,
-    lockPrompt: els.arenaLockPrompt,
-    crosshair: els.arenaCrosshair,
-    dmgVignette: els.arenaDmgVignette,
-  },
-  {
-    getSelfName: () => state.activeProfile?.name || sync.nickname || 'Oyuncu',
-    onSendArenaState: (st) => sync.sendArenaState(st),
-    onSendArenaEvent: (ev) => sync.sendArenaEvent(ev),
-  }
-);
-
-function setArenaOpen(open) {
-  els.arenaStage.classList.toggle('hidden', !open);
-  els.toggleArenaBtn.textContent = open ? 'Filme dön' : 'Arena';
-  if (open) {
-    els.arenaLockPrompt.classList.remove('hidden');
-    arenaGame.start();
-  } else {
-    arenaGame.stop();
-  }
-}
-
-// ---- PRANK AD INSTANCE (Host-only trigger) ----
 const prankAds = new PrankAdPlayer(els.prankAdOverlay, {
   onHostCancelAd: () => sync.cancelPrankAd(),
   onAdFinished: () => {
     if (state.wasPlayingBeforeAd && state.currentMedia) {
       state.wasPlayingBeforeAd = false;
-      els.videoEl.play().catch(() => {});
-      if (sync.role === 'host') {
+      player.playLocally();
+      if (sync.hasRemote()) {
         sync.broadcastPlaybackState({ ...player.getState(), isPlaying: true, action: 'play' });
       }
     }
@@ -726,18 +706,12 @@ const prankAds = new PrankAdPlayer(els.prankAdOverlay, {
 });
 
 function startPrankAdLocally({ adId, durationSec }) {
-  state.wasPlayingBeforeAd = !!state.currentMedia && !els.videoEl.paused;
-  if (!els.videoEl.paused) {
-    player._guardRemote(() => els.videoEl.pause());
-  }
-  prankAds.play({
-    adId,
-    durationSec: durationSec || 15,
-    isHost: sync.isOwner,
-  });
+  state.wasPlayingBeforeAd = !!state.currentMedia && !player.isPaused();
+  if (!player.isPaused()) player.pauseLocally();
+  prankAds.play({ adId, durationSec: durationSec || 15, isHost: sync.isOwner });
 }
 
-// ---- ROOM SYNC INSTANCE ----
+// ---- ROOM SYNC ----
 const sync = new RoomSync({
   onRoomJoined: async ({ role }) => {
     els.hostControlsCard.classList.toggle('hidden', role !== 'host');
@@ -754,7 +728,6 @@ const sync = new RoomSync({
     updateEngineBadge();
     updateRemoteUI();
     updatePresenceUI();
-    await reloadRoomChatHistory();
   },
   onMembersChange: (members) => {
     renderMembers(members);
@@ -774,27 +747,47 @@ const sync = new RoomSync({
   onChatMessage: (msg) => handleChatMessage(msg, true),
   onReaction: (msg) => spawnReaction(msg.emoji, msg.senderId),
   onTungRain: (msg) => spawnTungRain(msg),
-  onArenaState: (peerId, data) => arenaGame.handleRemoteState(peerId, data),
-  onArenaEvent: (peerId, ev) => arenaGame.handleRemoteEvent(peerId, sync.selfId, ev),
   onPrankAd: (msg) => startPrankAdLocally(msg),
   onPrankAdStop: () => prankAds.stop(false),
+  onRemoteScreenStream: (remoteStream) => {
+    state.viewingRemoteScreen = true;
+    state.currentMedia = null;
+    player.destroyHls();
+    player.destroyYouTube();
+    els.emptyStage.classList.add('hidden');
+    els.videoEl.classList.remove('hidden');
+    els.videoEl.srcObject = remoteStream;
+    els.videoEl.muted = false;
+    els.videoEl.play().catch(() => setBanner(true, 'Canlı yayını izlemek için ekrana tıkla'));
+    els.npTitle.textContent = 'Canlı Ekran Paylaşımı';
+    els.npMeta.textContent = 'P2P Canlı Akış';
+  },
+  onRemoteScreenEnded: () => {
+    if (!state.viewingRemoteScreen) return;
+    state.viewingRemoteScreen = false;
+    els.videoEl.srcObject = null;
+    els.npTitle.textContent = 'ManiFlix';
+    els.npMeta.textContent = '';
+    els.emptyStage.classList.remove('hidden');
+  },
   getHostSnapshot: () => ({
     hasMedia: !!state.currentMedia,
     media: state.currentMedia,
     subtitle: state.currentSubtitle,
     ...player.getState(),
   }),
-  onRemoteLoadMedia: async (media, _tunnel, snapshot, rebroadcastAsHost = false) => {
-    await loadMediaLocally(media, !!rebroadcastAsHost, snapshot || null);
+  onRemoteLoadMedia: async (media, _tunnel, snapshot) => {
+    if (!media) return;
+    if (media.loadId && media.loadId === state.currentLoadId) return;
+    await loadMediaLocally(media, false, snapshot || null);
   },
   onRemotePlaybackState: (msg, oneWayMs) => {
+    if (state.isSharingScreen || state.viewingRemoteScreen) return;
     player.applyRemoteState(msg, oneWayMs, msg.action === 'seek');
   },
-  onRemoteSubtitle: async (sub) => {
-    await applySubtitleLocally(sub, false);
-  },
+  onRemoteSubtitle: async (sub) => applySubtitleLocally(sub, false),
   onGuestBuffering: (member, isBuff) => {
-    if (sync.autoPauseBuffer && isBuff && !els.videoEl.paused) {
+    if (sync.autoPauseBuffer && isBuff && !player.isPaused()) {
       appendSystemMsg(`${member.name} yükleniyor...`);
     }
   },
@@ -805,14 +798,13 @@ function renderMembers(members) {
     ? members
     : [{
         id: 'solo',
-        name: state.activeProfile?.name || sync.nickname,
+        name: state.activeProfile?.name || sync.nickname || 'Misafir',
         bio: state.activeProfile?.bio || '',
         color: state.activeProfile?.color || sync.avatarColor,
         avatarDataUrl: state.activeProfile?.avatarDataUrl || '',
         avatarUrl: state.activeProfile?.avatarUrl || '',
         role: 'solo',
         buffering: false,
-        hasLocalEngine: state.localEngineOnline,
       }];
 
   els.memberCount.textContent = String(list.length);
@@ -823,19 +815,15 @@ function renderMembers(members) {
     const isController = sync.role === 'solo' || sync.controllerId === m.id;
     const isSelf = m.id === 'solo' || m.id === sync.selfId;
 
-    // 1. Sidebar member row
     const item = document.createElement('div');
     item.className = 'member-item';
-
     const left = document.createElement('div');
     left.className = 'member-left';
     const av = document.createElement('div');
     av.className = 'avatar sm';
     renderAvatarInto(av, m);
 
-    const roleTxt = m.role === 'host' ? 'Host' : m.role === 'guest' ? 'Misafir' : 'Aktif';
-    const subParts = [roleTxt, isController ? 'Kumanda' : '', m.bio || ''].filter(Boolean);
-
+    const subParts = [isController ? 'Kumanda' : '', m.bio || ''].filter(Boolean);
     const info = document.createElement('div');
     info.innerHTML = `<div class="member-name">${escapeText(m.name)}</div><div class="member-sub">${escapeText(subParts.join(' · '))}</div>`;
     left.appendChild(av);
@@ -855,21 +843,16 @@ function renderMembers(members) {
       badge.textContent = m.buffering ? 'Yükleniyor' : isController ? 'Kumanda' : 'Eşit';
       rightBox.appendChild(badge);
     }
-
     item.appendChild(left);
     item.appendChild(rightBox);
     els.memberList.appendChild(item);
 
-    // 2. Hyperbeam-style bottom-center circular avatar seat
+    // Bottom-center Hyperbeam avatar seat
     const seat = document.createElement('button');
     seat.type = 'button';
     seat.className = `seat-tile${isController ? ' has-remote' : ''}${m.buffering ? ' buffering' : ''}`;
     seat.dataset.memberId = m.id;
-    seat.title = isSelf
-      ? `${m.name} (Profili düzenle)`
-      : sync.role === 'host'
-        ? `${m.name} — tıklayıp kumandayı ver`
-        : m.name;
+    seat.title = isSelf ? `${m.name} (Profil)` : sync.role === 'host' ? `${m.name} (Kumandayı ver)` : m.name;
 
     const ring = document.createElement('div');
     ring.className = 'seat-ring';
@@ -877,22 +860,17 @@ function renderMembers(members) {
     seatAv.className = 'avatar';
     renderAvatarInto(seatAv, m);
     ring.appendChild(seatAv);
-
     if (isController) {
       const pip = document.createElement('span');
       pip.className = 'seat-remote-pip';
-      pip.title = 'Kumanda';
-      pip.innerHTML = '▶';
+      pip.textContent = '▶';
       ring.appendChild(pip);
     }
-
     const nameEl = document.createElement('span');
     nameEl.className = 'seat-name';
     nameEl.textContent = m.name;
-
     seat.appendChild(ring);
     seat.appendChild(nameEl);
-
     seat.addEventListener('click', () => {
       if (isSelf) {
         fillProfileEditor(state.activeProfile);
@@ -902,45 +880,53 @@ function renderMembers(members) {
         sync.giveRemoteTo(m.id);
       }
     });
-
     els.dockAvatars.appendChild(seat);
   });
 }
 
-// ---- MEDIA LOADING ----
+// ---- MEDIA LOADING (YOUTUBE + STREMIO + DIRECT) ----
 async function loadMediaLocally(media, broadcastToRoom = true, startState = null) {
+  if (state.isSharingScreen) toggleScreenShare();
+  state.viewingRemoteScreen = false;
+  els.videoEl.srcObject = null;
+  els.videoEl.muted = false;
+
+  const isYT = !!media.youtubeId;
   const engineBase = getEffectiveEngineBase();
-  const needsEngine = !!media.infoHash || (media.url && els.modeSelect.value === 'hls' && !/\.m3u8(\?|$)/i.test(media.url));
+  const needsEngine = !isYT && (!!media.infoHash || (media.url && els.modeSelect.value === 'hls' && !/\.m3u8(\?|$)/i.test(media.url)));
 
   if (needsEngine && !state.localEngineOnline && !(sync.role === 'guest' && sync.hostTunnelUrl)) {
-    toast('Stremio sunucusu bulunamadı. baslat-host.bat ile başlat.', 'err');
-    openModal('settingsModal');
+    toast('Yerel Stremio motoru çalışmıyor. YouTube linki veya Ekran paylaşımını kullanabilirsin.', 'err');
     return;
   }
 
-  state.currentMedia = media;
+  const withId = media.loadId ? media : { ...media, loadId: `ld_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` };
+  state.currentMedia = withId;
+  state.currentLoadId = withId.loadId;
+
   els.emptyStage.classList.add('hidden');
-  els.npTitle.textContent = media.title || 'Yayın';
-  els.npMeta.textContent = media.subtitle || (media.infoHash ? `Stremio kaynağı (${media.infoHash.slice(0, 8)})` : 'Direkt akış');
-  if (media.poster) {
-    els.npPoster.src = media.poster;
+  els.npTitle.textContent = withId.title || 'Yayın';
+  els.npMeta.textContent = isYT ? 'YouTube' : (withId.subtitle || '');
+  if (withId.poster) {
+    els.npPoster.src = withId.poster;
     els.npPoster.classList.remove('hidden');
   } else {
     els.npPoster.classList.add('hidden');
   }
 
-  setBanner(true, 'Akış hazırlanıyor...');
-  try {
-    const playback = await prepareMediaPlayback(media, els.modeSelect.value, engineBase);
-    state.currentPlayback = playback;
-    if (playback.resolvedFileIdx !== undefined) media.fileIdx = playback.resolvedFileIdx;
-    if (broadcastToRoom) sync.broadcastMedia(media);
+  if (broadcastToRoom) sync.broadcastMedia(withId);
 
-    await player.loadPlayback(playback, media, startState);
+  setBanner(true, isYT ? 'YouTube açılıyor...' : 'Yayın hazırlanıyor...');
+  try {
+    const playback = await prepareMediaPlayback(withId, els.modeSelect.value, engineBase);
+    state.currentPlayback = playback;
+    if (playback.resolvedFileIdx !== undefined) withId.fileIdx = playback.resolvedFileIdx;
+
+    await player.loadPlayback(playback, withId, startState);
     startStatsPolling(playback.statsUrl);
 
-    if (media.imdbType && media.videoId) {
-      loadOpenSubtitlesFor(media.imdbType, media.videoId, broadcastToRoom);
+    if (withId.imdbType && withId.videoId) {
+      loadOpenSubtitlesFor(withId.imdbType, withId.videoId, broadcastToRoom);
     }
   } catch (err) {
     setBanner(false);
@@ -950,10 +936,7 @@ async function loadMediaLocally(media, broadcastToRoom = true, startState = null
 
 function startStatsPolling(statsUrl) {
   if (state.statsTimer) clearInterval(state.statsTimer);
-  if (!statsUrl) {
-    els.streamStats.classList.add('hidden');
-    return;
-  }
+  if (!statsUrl) { els.streamStats.classList.add('hidden'); return; }
   els.streamStats.classList.remove('hidden');
   const poll = async () => {
     const st = await fetchStreamStats(statsUrl);
@@ -961,7 +944,7 @@ function startStatsPolling(statsUrl) {
     const mbps = ((st.downloadSpeed || 0) / 1048576).toFixed(1);
     const peers = st.peers ?? st.unchoked ?? 0;
     els.statSpeed.textContent = `${mbps} MB/s`;
-    els.statPeers.textContent = `${peers} kaynak`;
+    els.statPeers.textContent = `${peers}`;
   };
   poll();
   state.statsTimer = setInterval(poll, 2500);
@@ -985,7 +968,7 @@ async function loadOpenSubtitlesFor(type, videoId, autoSelectTurkish = false) {
 
 function renderSubtitleList() {
   if (!state.availableSubtitles.length) {
-    els.subtitleList.innerHTML = '<div class="muted-note">Altyazı bulunamadı. Yukarıdan .srt veya .vtt yükleyebilirsin.</div>';
+    els.subtitleList.innerHTML = '<div class="muted-note">Altyazı bulunamadı.</div>';
     return;
   }
   els.subtitleList.innerHTML = state.availableSubtitles
@@ -1016,9 +999,8 @@ async function applySubtitleLocally(sub, broadcast = true) {
     return;
   }
   try {
-    if (sub.kind === 'text' && sub.text) {
-      player.loadSubtitleText(sub.text, sub);
-    } else if (sub.kind === 'url' && sub.url) {
+    if (sub.kind === 'text' && sub.text) player.loadSubtitleText(sub.text, sub);
+    else if (sub.kind === 'url' && sub.url) {
       const vttUrl = buildVttSubtitleUrl(sub.url, 0, getEffectiveEngineBase());
       await player.loadSubtitleFromVttUrl(vttUrl, sub);
     }
@@ -1032,17 +1014,11 @@ async function applySubtitleLocally(sub, broadcast = true) {
 async function loadCatalogGrid(type = 'movie', query = '') {
   els.catalogDetailView.classList.add('hidden');
   els.catalogGridView.classList.remove('hidden');
-  els.catalogSectionLabel.textContent = query
-    ? `"${query}" sonuçları`
-    : type === 'movie' ? 'Popüler filmler' : 'Popüler diziler';
+  els.catalogSectionLabel.textContent = query ? `"${query}"` : type === 'movie' ? 'Popüler filmler' : 'Popüler diziler';
   els.posterGrid.innerHTML = '<div class="muted-note">Yükleniyor...</div>';
-
   try {
     const metas = query ? await searchCatalog(type, query) : await fetchPopularCatalog(type);
-    if (!metas.length) {
-      els.posterGrid.innerHTML = '<div class="muted-note">Sonuç bulunamadı.</div>';
-      return;
-    }
+    if (!metas.length) { els.posterGrid.innerHTML = '<div class="muted-note">Sonuç yok.</div>'; return; }
     els.posterGrid.innerHTML = metas
       .map((m) => `
         <div class="poster-card" data-id="${escapeText(m.id)}" data-type="${escapeText(m.type || type)}">
@@ -1052,12 +1028,11 @@ async function loadCatalogGrid(type = 'movie', query = '') {
         </div>
       `)
       .join('');
-
     els.posterGrid.querySelectorAll('.poster-card').forEach((card) => {
       card.addEventListener('click', () => openTitleDetail(card.dataset.type, card.dataset.id));
     });
   } catch (err) {
-    els.posterGrid.innerHTML = `<div class="muted-note">Katalog yüklenemedi: ${escapeText(err.message)}</div>`;
+    els.posterGrid.innerHTML = `<div class="muted-note">${escapeText(err.message)}</div>`;
   }
 }
 
@@ -1067,7 +1042,6 @@ async function openTitleDetail(type, id) {
   els.detailHeader.innerHTML = '<div class="muted-note">Yükleniyor...</div>';
   els.episodePickerWrap.classList.add('hidden');
   els.streamList.innerHTML = '';
-
   try {
     const meta = await fetchMeta(type, id);
     state.detailMeta = meta;
@@ -1080,7 +1054,6 @@ async function openTitleDetail(type, id) {
         <div class="detail-desc">${escapeText(meta.description || '')}</div>
       </div>
     `;
-
     if (type === 'series' && Array.isArray(meta.videos) && meta.videos.length) {
       els.episodePickerWrap.classList.remove('hidden');
       const seasons = [...new Set(meta.videos.map((v) => v.season).filter((s) => s > 0))].sort((a, b) => a - b);
@@ -1091,7 +1064,7 @@ async function openTitleDetail(type, id) {
       loadStreamsUI(type, meta.id, meta.name);
     }
   } catch (err) {
-    els.detailHeader.innerHTML = `<div class="muted-note">Detay alınamadı: ${escapeText(err.message)}</div>`;
+    els.detailHeader.innerHTML = `<div class="muted-note">${escapeText(err.message)}</div>`;
   }
 }
 
@@ -1099,7 +1072,6 @@ function renderSeasonsAndEpisodes(meta, seasons) {
   els.seasonTabs.innerHTML = seasons
     .map((s) => `<button class="season-btn${s === state.selectedSeason ? ' active' : ''}" data-season="${s}">Sezon ${s}</button>`)
     .join('');
-
   els.seasonTabs.querySelectorAll('.season-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.selectedSeason = Number(btn.dataset.season);
@@ -1107,17 +1079,12 @@ function renderSeasonsAndEpisodes(meta, seasons) {
     });
   });
 
-  const eps = (meta.videos || [])
-    .filter((v) => v.season === state.selectedSeason)
-    .sort((a, b) => (a.episode || 0) - (b.episode || 0));
-
-  if (eps.length && (!state.selectedVideoId || !eps.some((e) => e.id === state.selectedVideoId))) {
-    state.selectedVideoId = eps[0].id;
-  }
+  const eps = (meta.videos || []).filter((v) => v.season === state.selectedSeason).sort((a, b) => (a.episode || 0) - (b.episode || 0));
+  if (eps.length && (!state.selectedVideoId || !eps.some((e) => e.id === state.selectedVideoId))) state.selectedVideoId = eps[0].id;
 
   els.episodeList.innerHTML = eps
     .map((ep) => `
-      <button class="ep-chip${ep.id === state.selectedVideoId ? ' active' : ''}" data-vid="${escapeText(ep.id)}" data-ep-title="${escapeText(`S${ep.season}E${ep.episode} ${ep.title || ep.name || ''}`)}">
+      <button class="ep-chip${ep.id === state.selectedVideoId ? ' active' : ''}" data-vid="${escapeText(ep.id)}" data-ep-title="${escapeText(`S${ep.season}E${ep.episode}`)}">
         <div class="ep-num">S${ep.season} B${ep.episode}</div>
         <div class="ep-name">${escapeText(ep.title || ep.name || `Bölüm ${ep.episode}`)}</div>
       </button>
@@ -1133,37 +1100,23 @@ function renderSeasonsAndEpisodes(meta, seasons) {
   });
 
   const activeEp = eps.find((e) => e.id === state.selectedVideoId) || eps[0];
-  if (activeEp) {
-    loadStreamsUI('series', activeEp.id, `${meta.name} (S${activeEp.season}E${activeEp.episode})`);
-  }
+  if (activeEp) loadStreamsUI('series', activeEp.id, `${meta.name} (S${activeEp.season}E${activeEp.episode})`);
 }
 
 async function loadStreamsUI(type, videoId, displayTitle) {
   els.streamList.innerHTML = '<div class="muted-note">Kaynaklar aranıyor...</div>';
   let result;
   if (sync.role === 'guest' && getConfiguredAddons().length === 0) {
-    try {
-      result = await sync.requestStreamsFromHost(type, videoId);
-    } catch (err) {
-      els.streamList.innerHTML = `<div class="muted-note">${escapeText(err.message)}</div>`;
-      return;
-    }
+    try { result = await sync.requestStreamsFromHost(type, videoId); }
+    catch (err) { els.streamList.innerHTML = `<div class="muted-note">${escapeText(err.message)}</div>`; return; }
   } else {
     result = await fetchStreamsForVideo(type, videoId);
   }
-  const { streams, noAddons } = result || { streams: [], noAddons: false };
-
-  if (noAddons) {
-    els.streamList.innerHTML = '<div class="muted-note">Kayıtlı eklenti yok.</div>';
-    return;
-  }
-  if (!streams.length) {
-    els.streamList.innerHTML = '<div class="muted-note">Kaynak bulunamadı.</div>';
-    return;
-  }
+  const { streams } = result || { streams: [] };
+  if (!streams.length) { els.streamList.innerHTML = '<div class="muted-note">Kaynak bulunamadı.</div>'; return; }
 
   els.streamList.innerHTML = streams
-    .slice(0, 45)
+    .slice(0, 40)
     .map((s, idx) => {
       const rawName = String(s.name || s.addonName || '').replace(/\s+/g, ' ').trim();
       const rawTitle = String(s.title || s.description || '').trim();
@@ -1171,15 +1124,13 @@ async function loadStreamsUI(type, videoId, displayTitle) {
       const qMatch = (rawName + ' ' + rawTitle).match(/\b(4K|2160p|1080p|720p|480p)\b/i);
       const qLabel = qMatch ? qMatch[1].toUpperCase() : 'HD';
       const qClass = /4K|2160P/i.test(qLabel) ? 'uhd' : /1080P/i.test(qLabel) ? 'fhd' : '';
-      const primaryTitle = lines[0] || rawName || 'Kaynak';
-      const subMeta = lines.slice(1).join(' · ') || rawName;
       return `
         <div class="stream-item" data-sidx="${idx}">
           <div class="stream-left">
             <span class="stream-q ${qClass}">${escapeText(qLabel)}</span>
             <div class="stream-info">
-              <div class="stream-name">${escapeText(primaryTitle)}</div>
-              <div class="stream-desc">${escapeText(subMeta)}</div>
+              <div class="stream-name">${escapeText(lines[0] || rawName || 'Kaynak')}</div>
+              <div class="stream-desc">${escapeText(lines.slice(1).join(' · ') || rawName)}</div>
             </div>
           </div>
           <span class="stream-addon-tag">${escapeText(s.addonName || '')}</span>
@@ -1191,9 +1142,13 @@ async function loadStreamsUI(type, videoId, displayTitle) {
   els.streamList.querySelectorAll('.stream-item').forEach((item) => {
     item.addEventListener('click', () => {
       if (!sync.hasRemote()) {
-        const holder = sync.getControllerMember();
-        toast(holder ? `Kumanda ${holder.name} kullanıcısında — önce Kumandayı al.` : 'Önce Kumandayı al.', 'err');
-        return;
+        if (!sync.remoteLocked && sync.role === 'guest') {
+          sync.takeRemote();
+        } else {
+          const holder = sync.getControllerMember();
+          toast(holder ? `Kumanda ${holder.name} kullanıcısında (kilitli).` : 'Kumanda kilitli.', 'err');
+          return;
+        }
       }
       const s = streams[Number(item.dataset.sidx)];
       if (!s) return;
@@ -1209,13 +1164,7 @@ async function loadStreamsUI(type, videoId, displayTitle) {
         url: s.url || null,
       };
       closeModal('catalogModal');
-      if (sync.role === 'guest') {
-        // Guest with remote asks Host to prepare torrent on Host Stremio and broadcast to room
-        setBanner(true, 'Sunucu yayını hazırlıyor...');
-        sync.broadcastMedia(media);
-      } else {
-        loadMediaLocally(media, true);
-      }
+      loadMediaLocally(media, true);
     });
   });
 }
@@ -1223,20 +1172,12 @@ async function loadStreamsUI(type, videoId, displayTitle) {
 // ---- SETTINGS ----
 function renderConfiguredAddons() {
   const addons = getConfiguredAddons();
-  updateAddonChecklist();
-  if (!addons.length) {
-    els.configuredAddonsList.innerHTML = '<div class="muted-note">Kayıtlı eklenti yok.</div>';
-    return;
-  }
+  if (!addons.length) { els.configuredAddonsList.innerHTML = '<div class="muted-note">Kayıtlı eklenti yok.</div>'; return; }
   els.configuredAddonsList.innerHTML = addons
-    .map((a) => `<span class="addon-chip"><span>${escapeText(a.name)}</span><button data-remove-url="${escapeText(a.transportUrl)}" title="Kaldır">&times;</button></span>`)
+    .map((a) => `<span class="addon-chip"><span>${escapeText(a.name)}</span><button data-remove-url="${escapeText(a.transportUrl)}">&times;</button></span>`)
     .join('');
-
   els.configuredAddonsList.querySelectorAll('button[data-remove-url]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      removeConfiguredAddon(btn.dataset.removeUrl);
-      renderConfiguredAddons();
-    });
+    btn.addEventListener('click', () => { removeConfiguredAddon(btn.dataset.removeUrl); renderConfiguredAddons(); });
   });
 }
 
@@ -1255,35 +1196,27 @@ function switchCatalogTab(name) {
   els.catalogDirectPane.classList.toggle('hidden', name !== 'direct');
 }
 
+// ---- EVENTS ----
 function bindEvents() {
   document.querySelectorAll('[data-close]').forEach((btn) => {
     btn.addEventListener('click', () => closeModal(btn.dataset.close));
   });
   document.querySelectorAll('.modal-backdrop').forEach((bg) => {
     bg.addEventListener('click', (e) => {
-      if (e.target === bg) bg.classList.add('hidden');
+      if (e.target === bg && bg.id !== 'firstNameModal') bg.classList.add('hidden');
     });
   });
 
-  // Topbar & Empty stage (no room-creation modals!)
-  els.toggleArenaBtn.addEventListener('click', () => setArenaOpen(!arenaGame.running));
-  els.emptyArenaBtn.addEventListener('click', () => setArenaOpen(true));
-  els.arenaExitBtn.addEventListener('click', () => setArenaOpen(false));
+  els.shareScreenBtn.addEventListener('click', toggleScreenShare);
+  els.emptyShareBtn.addEventListener('click', toggleScreenShare);
   els.openCatalogBtn.addEventListener('click', () => {
     openModal('catalogModal');
     switchCatalogTab('discover');
     if (!els.posterGrid.children.length) loadCatalogGrid(els.searchTypeSelect.value);
   });
   els.emptyBrowseBtn.addEventListener('click', () => els.openCatalogBtn.click());
-  els.emptyPasteBtn.addEventListener('click', () => {
-    openModal('catalogModal');
-    switchCatalogTab('direct');
-  });
-  els.openProfileBtn.addEventListener('click', () => {
-    fillProfileEditor(state.activeProfile);
-    renderSavedProfilesList();
-    openModal('profileModal');
-  });
+  els.emptyPasteBtn.addEventListener('click', () => { openModal('catalogModal'); switchCatalogTab('direct'); });
+  els.openProfileBtn.addEventListener('click', () => { fillProfileEditor(state.activeProfile); renderSavedProfilesList(); openModal('profileModal'); });
   els.openSettingsBtn.addEventListener('click', () => {
     if (!sync.isOwner) return;
     els.serverUrlInput.value = getServerUrl();
@@ -1291,27 +1224,18 @@ function bindEvents() {
     renderConfiguredAddons();
     openModal('settingsModal');
   });
-  els.stremioStatusBtn.addEventListener('click', () => {
-    if (sync.isOwner) els.openSettingsBtn.click();
-  });
+  els.stremioStatusBtn.addEventListener('click', () => { if (sync.isOwner) els.openSettingsBtn.click(); });
 
   // Profile modal
   els.chooseAvatarBtn.addEventListener('click', () => els.profileAvatarFile.click());
   els.profileAvatarFile.addEventListener('change', async () => {
     const file = els.profileAvatarFile.files?.[0];
     if (!file) return;
-    try {
-      state.draftAvatarDataUrl = await compressImageFile(file, 200, 0.85);
-      updateProfilePreview();
-    } catch (err) {
-      toast(err.message, 'err');
-    }
+    try { state.draftAvatarDataUrl = await compressImageFile(file, 200, 0.85); updateProfilePreview(); }
+    catch (err) { toast(err.message, 'err'); }
     els.profileAvatarFile.value = '';
   });
-  els.removeAvatarBtn.addEventListener('click', () => {
-    state.draftAvatarDataUrl = '';
-    updateProfilePreview();
-  });
+  els.removeAvatarBtn.addEventListener('click', () => { state.draftAvatarDataUrl = ''; updateProfilePreview(); });
   els.profileNameInput.addEventListener('input', updateProfilePreview);
   els.profileColorSwatches.querySelectorAll('.swatch').forEach((sw) => {
     sw.addEventListener('click', () => {
@@ -1326,10 +1250,7 @@ function bindEvents() {
   });
   els.saveProfileBtn.addEventListener('click', async () => {
     const name = els.profileNameInput.value.trim();
-    if (!name) {
-      toast('Lütfen bir ad yaz.', 'err');
-      return;
-    }
+    if (!name) return toast('Lütfen bir ad yaz.', 'err');
     try {
       const res = await saveProfile({
         id: els.editingProfileId.value || undefined,
@@ -1344,13 +1265,13 @@ function bindEvents() {
       applyActiveProfile(res.profile);
       fillProfileEditor(res.profile);
       renderSavedProfilesList();
-      toast('Profil bilgisayarına kaydedildi.', 'ok');
+      toast('Profil kaydedildi.', 'ok');
     } catch (err) {
       toast(err.message, 'err');
     }
   });
 
-  // Sidebar tabs & Chat + Photo sharing
+  // Sidebar & Chat
   document.querySelectorAll('.stab').forEach((tab) => {
     tab.addEventListener('click', () => {
       document.querySelectorAll('.stab').forEach((t) => t.classList.toggle('active', t === tab));
@@ -1358,70 +1279,43 @@ function bindEvents() {
       $('membersTab').classList.toggle('active', tab.dataset.tab === 'members');
     });
   });
-
   els.clearChatBtn.addEventListener('click', async () => {
     await clearChatHistory(getCurrentRoomKey());
     await reloadRoomChatHistory();
-    toast('Sohbet geçmişi temizlendi.');
   });
-
   els.attachPhotoBtn.addEventListener('click', () => els.chatPhotoInput.click());
   els.chatPhotoInput.addEventListener('change', () => {
     const file = els.chatPhotoInput.files?.[0];
     if (file) stageChatPhotoFile(file);
   });
   els.removePendingPhotoBtn.addEventListener('click', clearPendingPhoto);
-
-  // Ctrl+V paste image directly into chat
   els.chatInput.addEventListener('paste', (e) => {
-    const items = e.clipboardData?.items || [];
-    for (const item of items) {
+    for (const item of e.clipboardData?.items || []) {
       if (item.type?.startsWith('image/')) {
         const file = item.getAsFile();
-        if (file) {
-          e.preventDefault();
-          stageChatPhotoFile(file);
-          break;
-        }
+        if (file) { e.preventDefault(); stageChatPhotoFile(file); break; }
       }
     }
   });
-
-  // Drag & Drop image onto chat pane
-  els.chatTab.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    els.chatDropHint.classList.remove('hidden');
-  });
-  els.chatTab.addEventListener('dragleave', (e) => {
-    if (!els.chatTab.contains(e.relatedTarget)) els.chatDropHint.classList.add('hidden');
-  });
+  els.chatTab.addEventListener('dragover', (e) => { e.preventDefault(); els.chatDropHint.classList.remove('hidden'); });
+  els.chatTab.addEventListener('dragleave', (e) => { if (!els.chatTab.contains(e.relatedTarget)) els.chatDropHint.classList.add('hidden'); });
   els.chatTab.addEventListener('drop', (e) => {
     e.preventDefault();
     els.chatDropHint.classList.add('hidden');
     const file = e.dataTransfer?.files?.[0];
     if (file && file.type?.startsWith('image/')) stageChatPhotoFile(file);
   });
-
-  // Quick emoji picker
-  els.toggleEmojiBtn.addEventListener('click', () => {
-    els.emojiPopover.classList.toggle('hidden');
-  });
+  els.toggleEmojiBtn.addEventListener('click', () => els.emojiPopover.classList.toggle('hidden'));
   els.emojiPopover.querySelectorAll('button[data-ins]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      els.chatInput.value += btn.dataset.ins;
-      els.emojiPopover.classList.add('hidden');
-      els.chatInput.focus();
-    });
+    btn.addEventListener('click', () => { els.chatInput.value += btn.dataset.ins; els.emojiPopover.classList.add('hidden'); els.chatInput.focus(); });
   });
-
   els.chatForm.addEventListener('submit', (e) => {
     e.preventDefault();
     const text = els.chatInput.value.trim();
     const img = state.pendingPhotoDataUrl;
     if (!text && !img) return;
     if (/^\/tung(\s|$)/i.test(text) && !img) {
-      const payload = text.replace(/^\/tung\s*/i, '').trim();
-      sync.sendTungRain(payload);
+      sync.sendTungRain(text.replace(/^\/tung\s*/i, '').trim());
       els.chatInput.value = '';
       els.emojiPopover.classList.add('hidden');
       return;
@@ -1432,32 +1326,17 @@ function bindEvents() {
     els.emojiPopover.classList.add('hidden');
   });
 
-  // Lightbox
   els.closeLightboxBtn.addEventListener('click', () => els.photoLightbox.classList.add('hidden'));
-  els.photoLightbox.addEventListener('click', (e) => {
-    if (e.target === els.photoLightbox) els.photoLightbox.classList.add('hidden');
-  });
+  els.photoLightbox.addEventListener('click', (e) => { if (e.target === els.photoLightbox) els.photoLightbox.classList.add('hidden'); });
 
-  els.remoteLockToggle.addEventListener('change', () => {
-    sync.setHostSettings({ remoteLocked: els.remoteLockToggle.checked });
-  });
-  els.autoPauseBufferToggle.addEventListener('change', () => {
-    sync.setHostSettings({ autoPauseBuffer: els.autoPauseBufferToggle.checked });
-  });
+  els.remoteLockToggle.addEventListener('change', () => sync.setHostSettings({ remoteLocked: els.remoteLockToggle.checked }));
+  els.autoPauseBufferToggle.addEventListener('change', () => sync.setHostSettings({ autoPauseBuffer: els.autoPauseBufferToggle.checked }));
   els.hostPrankAdBtn.addEventListener('click', () => {
     if (!sync.isOwner) return;
-    const adId = pickRandomAdId(prankAds.lastAdId);
-    sync.triggerPrankAd(adId, 15);
+    sync.triggerPrankAd(pickRandomAdId(prankAds.lastAdId), 15);
   });
   els.remoteControlBtn.addEventListener('click', () => {
-    if (sync.role === 'solo') {
-      toast('Kumanda sende.', 'ok');
-      return;
-    }
-    if (sync.hasRemote()) {
-      toast('Kumanda şu an sende.', 'ok');
-      return;
-    }
+    if (sync.role === 'solo' || sync.hasRemote()) return toast('Kumanda sende.', 'ok');
     sync.takeRemote();
   });
 
@@ -1467,52 +1346,35 @@ function bindEvents() {
 
   // Player controls
   els.playPauseBtn.addEventListener('click', () => player.togglePlay());
-  els.videoEl.addEventListener('click', () => player.togglePlay());
+  els.videoEl.addEventListener('click', () => {
+    if (state.viewingRemoteScreen) { els.videoEl.play().catch(() => {}); setBanner(false); return; }
+    if (!state.isSharingScreen) player.togglePlay();
+  });
   els.rewindBtn.addEventListener('click', () => player.seekBy(-10));
   els.forwardBtn.addEventListener('click', () => player.seekBy(10));
-  els.forceSyncBtn.addEventListener('click', () => {
-    sync.requestFullSync();
-    toast('Eşitleme gönderildi.', 'ok');
-  });
-
-  els.seekSlider.addEventListener('input', () => {
-    state.isSeekingSlider = true;
-    els.currentTimeLabel.textContent = formatTime(Number(els.seekSlider.value));
-  });
-  els.seekSlider.addEventListener('change', () => {
-    state.isSeekingSlider = false;
-    player.seekTo(Number(els.seekSlider.value));
-  });
-  els.volumeSlider.addEventListener('input', () => {
-    els.videoEl.volume = Number(els.volumeSlider.value);
-    els.videoEl.muted = els.videoEl.volume === 0;
-  });
-  els.muteBtn.addEventListener('click', () => { els.videoEl.muted = !els.videoEl.muted; });
+  els.forceSyncBtn.addEventListener('click', () => { sync.requestFullSync(); toast('Eşitlendi.', 'ok'); });
+  els.seekSlider.addEventListener('input', () => { state.isSeekingSlider = true; els.currentTimeLabel.textContent = formatTime(Number(els.seekSlider.value)); });
+  els.seekSlider.addEventListener('change', () => { state.isSeekingSlider = false; player.seekTo(Number(els.seekSlider.value)); });
+  els.volumeSlider.addEventListener('input', () => player.setVolume(els.volumeSlider.value));
+  els.muteBtn.addEventListener('click', () => player.toggleMute());
   els.speedSelect.addEventListener('change', () => player.setRate(els.speedSelect.value));
   els.audioTrackSelect.addEventListener('change', () => player.setAudioTrack(els.audioTrackSelect.value));
   els.modeSelect.addEventListener('change', () => {
-    if (state.currentMedia) loadMediaLocally(state.currentMedia, false, player.getState());
+    if (state.currentMedia && !state.currentMedia.youtubeId) loadMediaLocally(state.currentMedia, false, player.getState());
   });
   els.toggleSidebarBtn.addEventListener('click', () => els.workspace.classList.toggle('sidebar-collapsed'));
   els.fullscreenBtn.addEventListener('click', () => {
     if (!document.fullscreenElement) els.workspace.requestFullscreen?.();
     else document.exitFullscreen?.();
   });
-
   els.playerShell.addEventListener('mousemove', () => {
     els.playerShell.classList.remove('idle-controls');
     clearTimeout(state.idleControlsTimer);
-    state.idleControlsTimer = setTimeout(() => {
-      if (!els.videoEl.paused) els.playerShell.classList.add('idle-controls');
-    }, 3000);
+    state.idleControlsTimer = setTimeout(() => { if (!player.isPaused()) els.playerShell.classList.add('idle-controls'); }, 3000);
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      els.photoLightbox.classList.add('hidden');
-      return;
-    }
-    if (arenaGame.running) return;
+    if (e.key === 'Escape') { els.photoLightbox.classList.add('hidden'); return; }
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     if (e.code === 'Space') { e.preventDefault(); player.togglePlay(); }
     else if (e.code === 'ArrowLeft') { e.preventDefault(); player.seekBy(-10); }
@@ -1523,35 +1385,21 @@ function bindEvents() {
   });
 
   // Catalog
-  document.querySelectorAll('.ctab').forEach((btn) => {
-    btn.addEventListener('click', () => switchCatalogTab(btn.dataset.ctab));
-  });
+  document.querySelectorAll('.ctab').forEach((btn) => btn.addEventListener('click', () => switchCatalogTab(btn.dataset.ctab)));
   els.catalogSearchBtn.addEventListener('click', () => loadCatalogGrid(els.searchTypeSelect.value, els.catalogSearchInput.value));
-  els.catalogSearchInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') loadCatalogGrid(els.searchTypeSelect.value, els.catalogSearchInput.value);
-  });
+  els.catalogSearchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') loadCatalogGrid(els.searchTypeSelect.value, els.catalogSearchInput.value); });
   els.searchTypeSelect.addEventListener('change', () => loadCatalogGrid(els.searchTypeSelect.value, els.catalogSearchInput.value));
-  els.backToGridBtn.addEventListener('click', () => {
-    els.catalogDetailView.classList.add('hidden');
-    els.catalogGridView.classList.remove('hidden');
-  });
-  els.refreshStreamsBtn.addEventListener('click', () => {
-    if (state.detailMeta && state.selectedVideoId) loadStreamsUI(state.detailMeta.type, state.selectedVideoId, state.detailMeta.name);
-  });
+  els.backToGridBtn.addEventListener('click', () => { els.catalogDetailView.classList.add('hidden'); els.catalogGridView.classList.remove('hidden'); });
+  els.refreshStreamsBtn.addEventListener('click', () => { if (state.detailMeta && state.selectedVideoId) loadStreamsUI(state.detailMeta.type, state.selectedVideoId, state.detailMeta.name); });
   els.playDirectBtn.addEventListener('click', () => {
     if (!sync.hasRemote()) {
-      toast('Önce Kumandayı al.', 'err');
-      return;
+      if (!sync.remoteLocked && sync.role === 'guest') sync.takeRemote();
+      else return toast('Kumanda kilitli.', 'err');
     }
     try {
       const media = parseDirectInput(els.directUrlInput.value, els.directTitleInput.value, els.directFileIdxInput.value);
       closeModal('catalogModal');
-      if (sync.role === 'guest') {
-        setBanner(true, 'Sunucu yayını hazırlıyor...');
-        sync.broadcastMedia(media);
-      } else {
-        loadMediaLocally(media, true);
-      }
+      loadMediaLocally(media, true);
     } catch (err) {
       toast(err.message, 'err');
     }
@@ -1559,151 +1407,104 @@ function bindEvents() {
 
   // Subtitles
   els.subtitleBtn.addEventListener('click', () => openModal('subtitleModal'));
-  els.disableSubBtn.addEventListener('click', () => {
-    applySubtitleLocally(null, true);
-    renderSubtitleList();
-    toast('Altyazı kapatıldı.');
-  });
+  els.disableSubBtn.addEventListener('click', () => { applySubtitleLocally(null, true); renderSubtitleList(); });
   document.querySelectorAll('[data-offset]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const val = btn.dataset.offset;
-      const next = val === 'reset' ? 0 : player.subOffsetMs + Number(val);
+      const next = btn.dataset.offset === 'reset' ? 0 : player.subOffsetMs + Number(btn.dataset.offset);
       player.setSubtitleOffset(next);
       els.subOffsetValue.textContent = `${next} ms`;
     });
   });
-  els.subSizeSlider.addEventListener('input', () => {
-    player.setSubtitleSize(els.subSizeSlider.value);
-    els.subSizeValue.textContent = `${els.subSizeSlider.value}%`;
-  });
+  els.subSizeSlider.addEventListener('input', () => { player.setSubtitleSize(els.subSizeSlider.value); els.subSizeValue.textContent = `${els.subSizeSlider.value}%`; });
   els.localSubFile.addEventListener('change', async () => {
     const file = els.localSubFile.files?.[0];
     if (!file) return;
-    const text = await file.text();
-    await applySubtitleLocally({ kind: 'text', text, label: file.name }, true);
+    await applySubtitleLocally({ kind: 'text', text: await file.text(), label: file.name }, true);
     toast(`Altyazı yüklendi: ${file.name}`, 'ok');
     closeModal('subtitleModal');
   });
 
-  // Settings
+  // Settings (owner only)
   els.testServerBtn.addEventListener('click', async () => {
     setServerUrl(els.serverUrlInput.value);
-    els.serverTestResult.className = 'status-note';
-    els.serverTestResult.textContent = 'Kontrol ediliyor...';
     const res = await refreshEngineHealth();
-    if (res.online) {
-      els.serverTestResult.textContent = `Stremio sunucusu aktif (v${res.version}, ${res.cacheGB} GB önbellek).`;
-    } else {
-      els.serverTestResult.className = 'status-note err';
-      els.serverTestResult.textContent = `Bağlanılamadı (${res.error}).`;
-    }
+    els.serverTestResult.className = res.online ? 'status-note' : 'status-note err';
+    els.serverTestResult.textContent = res.online ? `Stremio aktif (v${res.version}, ${res.cacheGB} GB)` : `Bağlanılamadı (${res.error})`;
   });
   els.saveTunnelBtn.addEventListener('click', async () => {
     const clean = setHostTunnelUrl(els.hostTunnelInput.value);
     sync.setHostTunnelUrl(clean);
-    if (!clean) {
-      els.serverTestResult.textContent = 'Tünel temizlendi.';
-      updateEngineBadge();
-      return;
-    }
-    const check = await checkEngineAt(clean);
-    if (check.online) {
-      els.serverTestResult.className = 'status-note';
-      els.serverTestResult.textContent = `Paylaşım tüneli aktif: ${clean}`;
-      toast('Paylaşım tüneli kaydedildi.', 'ok');
-    } else {
-      els.serverTestResult.className = 'status-note err';
-      els.serverTestResult.textContent = `Tünel yanıt vermiyor (${check.error}).`;
-    }
+    if (!clean) { els.serverTestResult.textContent = 'Tünel temizlendi.'; updateEngineBadge(); return; }
+    const check = await checkEngineAt(clean, 3000);
+    els.serverTestResult.className = check.online ? 'status-note' : 'status-note err';
+    els.serverTestResult.textContent = check.online ? `Tünel aktif: ${clean}` : `Yanıt yok (${check.error})`;
     updateEngineBadge();
   });
   els.syncStremioAddonsBtn.addEventListener('click', async () => {
-    const email = els.stremioEmailInput.value.trim();
-    const pass = els.stremioPassInput.value;
-    if (!email || !pass) return toast('Stremio e-posta ve şifreni gir.', 'err');
+    const email = els.stremioEmailInput.value.trim(), pass = els.stremioPassInput.value;
+    if (!email || !pass) return toast('Stremio e-posta ve şifre gir.', 'err');
     els.syncStremioAddonsBtn.disabled = true;
-    els.addonSyncStatus.textContent = 'Eklentiler çekiliyor...';
     try {
       const res = await importAddonsFromStremioAccount(email, pass);
       els.stremioPassInput.value = '';
-      els.addonSyncStatus.className = 'status-note';
-      els.addonSyncStatus.textContent = `${res.imported} eklenti kaydedildi (Toplam ${res.total}).`;
+      els.addonSyncStatus.textContent = `${res.imported} eklenti kaydedildi.`;
       renderConfiguredAddons();
-      toast(`${res.imported} eklenti bağlandı.`, 'ok');
     } catch (err) {
       els.addonSyncStatus.className = 'status-note err';
       els.addonSyncStatus.textContent = err.message;
-    } finally {
-      els.syncStremioAddonsBtn.disabled = false;
-    }
+    } finally { els.syncStremioAddonsBtn.disabled = false; }
   });
   els.addCustomAddonBtn.addEventListener('click', async () => {
     const url = els.customAddonInput.value.trim();
     if (!url) return;
-    try {
-      const added = await addCustomAddonUrl(url);
-      els.customAddonInput.value = '';
-      renderConfiguredAddons();
-      toast(`Eklendi: ${added.name}`, 'ok');
-    } catch (err) {
-      toast(err.message, 'err');
-    }
+    try { const added = await addCustomAddonUrl(url); els.customAddonInput.value = ''; renderConfiguredAddons(); toast(`Eklendi: ${added.name}`, 'ok'); }
+    catch (err) { toast(err.message, 'err'); }
   });
 }
 
-// ---- BOOTSTRAP WITH MANIFLIX SPLASH + TUNG TUNG SAHUR INTRO SOUND ----
+// ---- FAST NON-BLOCKING BOOTSTRAP (<500ms!) ----
 async function init() {
-  const splashStart = Date.now();
-  els.splashBar.style.width = '45%';
-
-  // Play ManiFlix Tung Tung Sahur intro sound (plays automatically inside ManiFlix.exe desktop app)
+  const t0 = Date.now();
+  els.splashBar.style.width = '55%';
   try {
     const introAudio = new Audio('./assets/maniflix-intro.mp3');
     introAudio.volume = 0.85;
     introAudio.play().catch(() => {});
   } catch {}
 
-  els.serverUrlInput.value = getServerUrl();
-  els.hostTunnelInput.value = getHostTunnelUrl();
-
   const params = new URLSearchParams(location.search);
   const tunnelParam = params.get('tunnel');
   if (tunnelParam && /^https:\/\/[a-z0-9.-]+/i.test(tunnelParam)) {
     const clean = setHostTunnelUrl(tunnelParam);
     sync.setHostTunnelUrl(clean);
-    els.hostTunnelInput.value = clean;
     params.delete('tunnel');
-    const cleanUrl = `${location.pathname}${params.toString() ? '?' + params.toString() : ''}${location.hash}`;
-    history.replaceState(null, '', cleanUrl);
+    history.replaceState(null, '', `${location.pathname}${params.toString() ? '?' + params.toString() : ''}${location.hash}`);
   } else {
     sync.setHostTunnelUrl(getHostTunnelUrl());
   }
 
   bindEvents();
 
-  // Parallel startup: PC disk storage + Stremio engine + Stremio addons
-  els.splashCaption.textContent = 'Stremio eklentileri ve yerel kayıtlar yükleniyor...';
+  // Fast 900ms parallel probe
   await Promise.all([probePcStorage(), refreshEngineHealth()]);
   sync.setOwner(isOwnerPc());
-  els.splashBar.style.width = '78%';
-
-  await Promise.all([syncAddonsFromPcDisk(), initProfiles(), reloadRoomChatHistory()]);
   updateStorageStatusUI();
-  renderConfiguredAddons();
   updateRemoteUI();
-  els.splashBar.style.width = '100%';
-  els.splashCaption.textContent = 'Ana Odaya bağlanılıyor...';
 
-  // Auto-join (or auto-host if first online!) the fixed friend-group Main Room
+  els.splashBar.style.width = '100%';
+  const elapsed = Date.now() - t0;
+  if (elapsed < 450) await new Promise((r) => setTimeout(r, 450 - elapsed));
+  els.splashScreen.classList.add('fade-out');
+  setTimeout(() => els.splashScreen.remove(), 350);
+
+  // Sync addons & ensure user has their OWN real name BEFORE joining room!
+  syncAddonsFromPcDisk().then(() => renderConfiguredAddons());
+  await initProfiles();
+  await reloadRoomChatHistory();
+
   const roomParam = params.get('room');
   const targetRoom = roomParam ? normalizeRoomCode(roomParam) : MAIN_ROOM_CODE;
   sync.joinOrHostMainRoom(targetRoom).catch(() => {});
-
-  // Let splash & intro sound land smoothly (~1.9s)
-  const elapsed = Date.now() - splashStart;
-  if (elapsed < 1900) await new Promise((r) => setTimeout(r, 1900 - elapsed));
-  els.splashScreen.classList.add('fade-out');
-  setTimeout(() => els.splashScreen.remove(), 500);
 
   setInterval(refreshEngineHealth, 15000);
 }

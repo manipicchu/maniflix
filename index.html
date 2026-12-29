@@ -17,7 +17,6 @@
     <div class="splash-inner">
       <img src="./assets/maniflix-logo.png" alt="ManiFlix" class="splash-logo" />
       <div class="splash-track"><div class="splash-bar" id="splashBar"></div></div>
-      <div class="splash-caption" id="splashCaption">Stremio ve yerel veriler hazırlanıyor...</div>
     </div>
   </div>
 
@@ -27,7 +26,6 @@
       <a href="./" class="wordmark" aria-label="ManiFlix">
         <img src="./assets/maniflix-logo.png" alt="ManiFlix" class="wordmark-img" />
       </a>
-
       <button id="stremioStatusBtn" class="status-inline hidden" title="Sunucu ve eklenti ayarları">
         <span class="dot checking" id="engineDot"></span>
         <span id="engineStatusText">Stremio</span>
@@ -36,16 +34,16 @@
 
     <div class="topbar-center">
       <div id="presencePill" class="room-bar">
-        <span class="dot online" id="presenceDot"></span>
+        <span class="dot checking" id="presenceDot"></span>
         <span class="room-code" id="presenceText">Bağlanıyor...</span>
       </div>
     </div>
 
     <div class="topbar-right">
-      <button id="toggleArenaBtn" class="btn secondary sm">Arena</button>
+      <button id="shareScreenBtn" class="btn secondary sm" title="Google veya herhangi bir tarayıcı sekmesini sesli paylaş">Ekran paylaş</button>
       <button id="openCatalogBtn" class="btn primary sm">Film seç</button>
       <button id="openProfileBtn" class="profile-trigger" title="Profil">
-        <span class="avatar sm" id="topbarAvatar">F</span>
+        <span class="avatar sm" id="topbarAvatar">?</span>
         <span class="profile-trigger-name" id="topbarProfileName">Profil</span>
       </button>
       <button id="openSettingsBtn" class="icon-btn hidden" title="Ayarlar">
@@ -59,62 +57,24 @@
     <section class="theater">
       <div class="player-shell" id="playerShell">
         <video id="videoEl" playsinline crossorigin="anonymous"></video>
+        <div id="ytPlayerContainer" class="yt-container hidden"></div>
         <div class="reaction-layer" id="reactionLayer" aria-hidden="true"></div>
         <div class="subtitle-overlay" id="subtitleOverlay"></div>
         <div class="prank-ad-overlay hidden" id="prankAdOverlay"></div>
 
-        <!-- KURT ARENA 2.0 (THREE.JS 3D QUAKE x WOLFTEAM) STAGE -->
-        <div class="arena-stage hidden" id="arenaStage">
-          <canvas id="arenaCanvas"></canvas>
-          <div class="arena-crosshair" id="arenaCrosshair"></div>
-          <div class="arena-dmg-vignette" id="arenaDmgVignette"></div>
-          <div class="arena-killfeed" id="arenaKillFeed"></div>
-          <div class="arena-banner hidden" id="arenaBanner"></div>
-          <button type="button" id="arenaExitBtn" class="arena-exit-btn">Arenadan çık</button>
-
-          <div class="arena-lock-prompt" id="arenaLockPrompt">
-            <div class="arena-prompt-box">
-              <div class="arena-prompt-title">Kurt Arena</div>
-              <div class="arena-keys">
-                <span><code>WASD</code> Hareket</span>
-                <span><code>Sol Tık</code> Ateş / Pençe</span>
-                <span><code>Q / 3</code> Kurt (3rd Person)</span>
-                <span><code>2x Space</code> Havada Takla</span>
-                <span><code>Sağ Tık</code> Kurt Atlayışı</span>
-                <span><code>1 / 2</code> Tüfek / Roket</span>
-              </div>
-              <div class="arena-click-note">Ekrana tıkla (ESC imleci açar)</div>
-            </div>
-          </div>
-
-          <div class="arena-hud-bar">
-            <div class="arena-hud-block">
-              <span class="arena-hud-label">CAN</span>
-              <strong id="arenaHpVal">100</strong>
-            </div>
-            <div class="arena-hud-block">
-              <span id="arenaModeLabel" class="arena-mode-tag human">TÜFEK</span>
-            </div>
-            <div class="arena-hud-block">
-              <span class="arena-hud-label">SKOR</span>
-              <strong id="arenaScoreVal">0 / 0</strong>
-            </div>
-          </div>
-        </div>
-
-        <!-- EMPTY STAGE — zero marketing copy -->
+        <!-- EMPTY STAGE -->
         <div class="empty-stage" id="emptyStage">
           <div class="empty-center">
             <img src="./assets/maniflix-logo.png" alt="ManiFlix" class="empty-logo" />
             <div class="empty-actions">
               <button id="emptyBrowseBtn" class="btn primary">Film / Dizi seç</button>
-              <button id="emptyArenaBtn" class="btn secondary">Arena</button>
-              <button id="emptyPasteBtn" class="btn quiet">Link yapıştır</button>
+              <button id="emptyPasteBtn" class="btn secondary">YouTube / Link yapıştır</button>
+              <button id="emptyShareBtn" class="btn quiet">Ekran paylaş (Google / Site)</button>
             </div>
           </div>
         </div>
 
-        <!-- LOADING / BUFFER BANNER -->
+        <!-- LOADING BANNER -->
         <div class="player-banner hidden" id="playerBanner">
           <span class="spinner"></span>
           <span id="playerBannerText">Yükleniyor...</span>
@@ -162,7 +122,7 @@
                 <option value="1.5">1.5x</option>
                 <option value="2">2x</option>
               </select>
-              <button id="toggleSidebarBtn" class="ctrl-btn" title="Sohbeti gizle/göster">Sohbet</button>
+              <button id="toggleSidebarBtn" class="ctrl-btn" title="Sohbeti gizle/göster (C)">Sohbet</button>
               <button id="fullscreenBtn" class="ctrl-btn" title="Tam ekran (F)">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
               </button>
@@ -171,7 +131,7 @@
         </div>
       </div>
 
-      <!-- HYPERBEAM-STYLE BOTTOM DOCK: NOW PLAYING + CENTERED AVATARS + KUMANDA -->
+      <!-- BOTTOM DOCK: NOW PLAYING + CENTERED AVATARS + KUMANDA -->
       <div class="bottom-dock">
         <div class="dock-left">
           <img id="npPoster" class="np-poster hidden" alt="" />
@@ -188,8 +148,8 @@
         <div class="dock-avatars" id="dockAvatars" aria-label="Odadaki kullanıcılar"></div>
 
         <div class="dock-right">
-          <button id="hostPrankAdBtn" class="prank-ad-btn" title="Odaya şaka reklamı ver (sadece sende görünür)">Reklam</button>
-          <button id="remoteControlBtn" class="remote-btn active" title="Kumandayı al veya durumunu gör">
+          <button id="hostPrankAdBtn" class="prank-ad-btn hidden" title="Reklam">Reklam</button>
+          <button id="remoteControlBtn" class="remote-btn active" title="Kumanda">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="2" width="12" height="20" rx="4"/><circle cx="12" cy="8" r="2"/><circle cx="9.5" cy="14" r="0.8" fill="currentColor"/><circle cx="14.5" cy="14" r="0.8" fill="currentColor"/><circle cx="9.5" cy="17.5" r="0.8" fill="currentColor"/><circle cx="14.5" cy="17.5" r="0.8" fill="currentColor"/></svg>
             <span id="remoteBtnLabel">Kumanda sende</span>
           </button>
@@ -204,32 +164,28 @@
       </div>
     </section>
 
-    <!-- RIGHT RAIL: CHAT & ROOM MEMBERS -->
+    <!-- RIGHT RAIL: CHAT & MEMBERS -->
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-head">
         <div class="sidebar-tabs">
           <button class="stab active" data-tab="chat">Sohbet</button>
           <button class="stab" data-tab="members">Odadakiler <span class="tab-count" id="memberCount">1</span></button>
         </div>
-        <button id="clearChatBtn" class="text-action" title="Bu odanın sohbet geçmişini temizle">Temizle</button>
+        <button id="clearChatBtn" class="text-action" title="Sohbet geçmişini temizle">Temizle</button>
       </div>
 
-      <!-- CHAT PANE -->
       <div class="tab-panel active" id="chatTab">
         <div class="chat-drop-hint hidden" id="chatDropHint">Fotoğrafı bırak, sohbete gönderilsin</div>
         <div class="chat-messages" id="chatMessages"></div>
 
-        <!-- PENDING PHOTO PREVIEW -->
         <div class="pending-photo hidden" id="pendingPhotoBar">
           <img id="pendingPhotoImg" alt="Önizleme" />
           <div class="pending-photo-meta">
             <span id="pendingPhotoName">Fotoğraf hazır</span>
-            <small>PC'de local-data/uploads klasörüne kaydedilir</small>
           </div>
           <button type="button" id="removePendingPhotoBtn" class="close-x" title="Kaldır">&times;</button>
         </div>
 
-        <!-- QUICK EMOJI POPOVER -->
         <div class="emoji-popover hidden" id="emojiPopover">
           <button type="button" data-ins="😂">😂</button>
           <button type="button" data-ins="🔥">🔥</button>
@@ -247,19 +203,18 @@
 
         <form class="chat-composer" id="chatForm">
           <input type="file" id="chatPhotoInput" accept="image/*" class="hidden" />
-          <button type="button" id="attachPhotoBtn" class="composer-icon" title="Fotoğraf gönder (veya Ctrl+V yapıştır)">
+          <button type="button" id="attachPhotoBtn" class="composer-icon" title="Fotoğraf gönder (veya Ctrl+V)">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
           </button>
           <button type="button" id="toggleEmojiBtn" class="composer-icon" title="Emoji">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
           </button>
-          <input type="text" id="chatInput" placeholder="Mesaj yaz veya ekran görüntüsü yapıştır..." autocomplete="off" maxlength="600" />
+          <input type="text" id="chatInput" placeholder="Mesaj yaz veya fotoğraf yapıştır..." autocomplete="off" maxlength="600" />
           <button type="submit" class="btn primary sm">Gönder</button>
         </form>
         <div class="storage-foot hidden" id="chatStorageFoot"></div>
       </div>
 
-      <!-- MEMBERS PANE -->
       <div class="tab-panel" id="membersTab">
         <div class="host-rules hidden" id="hostControlsCard">
           <label class="toggle-row">
@@ -276,7 +231,25 @@
     </aside>
   </main>
 
-  <!-- MODAL: PROFILE CREATE / SWITCH (LOCAL PC STORAGE) -->
+  <!-- MODAL: FIRST-TIME NAME PICKER (so nobody defaults to "Furkan"!) -->
+  <div class="modal-backdrop hidden" id="firstNameModal">
+    <div class="modal-card sm">
+      <div class="modal-head">
+        <h2>Adın ne?</h2>
+      </div>
+      <div class="modal-body">
+        <form id="firstNameForm">
+          <div class="field">
+            <label for="firstNameInput">Odada görünecek adın</label>
+            <input type="text" id="firstNameInput" placeholder="Örn: Mert" maxlength="28" required autocomplete="off" />
+          </div>
+          <button type="submit" class="btn primary full">Devam et</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: PROFILE CREATE / SWITCH -->
   <div class="modal-backdrop hidden" id="profileModal">
     <div class="modal-card md">
       <div class="modal-head">
@@ -286,7 +259,7 @@
       <div class="modal-body">
         <div class="profile-editor">
           <div class="avatar-picker">
-            <div class="avatar xl" id="profilePreviewAvatar">F</div>
+            <div class="avatar xl" id="profilePreviewAvatar">?</div>
             <input type="file" id="profileAvatarFile" accept="image/*" class="hidden" />
             <div class="avatar-actions">
               <button type="button" id="chooseAvatarBtn" class="btn secondary sm">Fotoğraf seç</button>
@@ -298,11 +271,11 @@
             <input type="hidden" id="editingProfileId" />
             <div class="field">
               <label for="profileNameInput">Görünen ad</label>
-              <input type="text" id="profileNameInput" placeholder="Örn: Furkan" maxlength="28" />
+              <input type="text" id="profileNameInput" placeholder="Adın" maxlength="28" />
             </div>
             <div class="field">
-              <label for="profileBioInput">Kısa durum (isteğe bağlı)</label>
-              <input type="text" id="profileBioInput" placeholder="Örn: Sinema gecesi" maxlength="80" />
+              <label for="profileBioInput">Kısa durum</label>
+              <input type="text" id="profileBioInput" placeholder="İsteğe bağlı" maxlength="80" />
             </div>
             <div class="field">
               <label>Renk</label>
@@ -316,29 +289,29 @@
               </div>
             </div>
             <div class="inline-actions">
-              <button type="button" id="saveProfileBtn" class="btn primary">Profili kaydet</button>
-              <button type="button" id="newProfileBtn" class="btn quiet">Yeni profil oluştur</button>
+              <button type="button" id="saveProfileBtn" class="btn primary">Kaydet</button>
+              <button type="button" id="newProfileBtn" class="btn quiet">Yeni profil</button>
             </div>
           </div>
         </div>
 
         <div class="divider"></div>
         <div class="saved-profiles-head">
-          <h3>PC'de kayıtlı profiller</h3>
-          <span class="muted-small" id="profileStorageLabel">local-data/profiles.json</span>
+          <h3>Kayıtlı profiller</h3>
+          <span class="muted-small" id="profileStorageLabel"></span>
         </div>
         <div class="saved-profiles-list" id="savedProfilesList"></div>
       </div>
     </div>
   </div>
 
-  <!-- MODAL: CATALOG / SEARCH / DIRECT LINK -->
+  <!-- MODAL: CATALOG / YOUTUBE / DIRECT LINK -->
   <div class="modal-backdrop hidden" id="catalogModal">
     <div class="modal-card xl">
       <div class="modal-head">
         <div class="inline-tabs">
           <button class="ctab active" data-ctab="discover">Film ve diziler</button>
-          <button class="ctab" data-ctab="direct">Link veya magnet</button>
+          <button class="ctab" data-ctab="direct">YouTube / Link / Magnet</button>
         </div>
         <button class="close-x" data-close="catalogModal">&times;</button>
       </div>
@@ -380,21 +353,21 @@
 
         <div id="catalogDirectPane" class="hidden">
           <div class="direct-box">
-            <h3>Magnet, InfoHash veya yayın linki</h3>
-            <p>Stremio'dan kopyaladığın yayın bağlantısını, magnet linkini veya direkt video adresini yapıştırabilirsin.</p>
+            <h3>YouTube, Magnet veya Video Linki</h3>
+            <p>Herhangi bir YouTube linkini, direkt .mp4 / .m3u8 adresini veya magnet linkini yapıştır.</p>
             <div class="field">
               <label for="directTitleInput">Başlık (isteğe bağlı)</label>
-              <input type="text" id="directTitleInput" placeholder="Örn: Interstellar" />
+              <input type="text" id="directTitleInput" placeholder="Örn: Film adı" />
             </div>
             <div class="field">
               <label for="directUrlInput">Bağlantı</label>
-              <textarea id="directUrlInput" rows="3" placeholder="magnet:?xt=urn:btih:... veya https://.../video.mp4"></textarea>
+              <textarea id="directUrlInput" rows="3" placeholder="https://www.youtube.com/watch?v=... veya magnet:?xt=..."></textarea>
             </div>
             <div class="field">
-              <label for="directFileIdxInput">Dosya sırası (boş bırakırsan ana video otomatik seçilir)</label>
+              <label for="directFileIdxInput">Torrent dosya sırası (boş = otomatik)</label>
               <input type="number" id="directFileIdxInput" placeholder="Otomatik" min="0" />
             </div>
-            <button id="playDirectBtn" class="btn primary">Oynat ve odaya gönder</button>
+            <button id="playDirectBtn" class="btn primary">Oynat</button>
           </div>
         </div>
       </div>
@@ -426,7 +399,7 @@
           </div>
         </div>
         <div class="field">
-          <label>Bilgisayardan .srt veya .vtt yükle (odayla paylaşılır)</label>
+          <label>Bilgisayardan .srt veya .vtt yükle</label>
           <input type="file" id="localSubFile" accept=".srt,.vtt" />
         </div>
         <div class="streams-head" style="margin-top:12px;">
@@ -434,13 +407,13 @@
           <button id="disableSubBtn" class="btn quiet sm">Kapat</button>
         </div>
         <div id="subtitleList" class="subtitle-list">
-          <div class="muted-note">Film veya dizi açıldığında Türkçe ve İngilizce altyazılar burada görünür.</div>
+          <div class="muted-note">Film açıldığında Türkçe ve İngilizce altyazılar burada görünür.</div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- MODAL: SETTINGS -->
+  <!-- MODAL: SETTINGS (OWNER ONLY) -->
   <div class="modal-backdrop hidden" id="settingsModal">
     <div class="modal-card md">
       <div class="modal-head">
@@ -449,16 +422,16 @@
       </div>
       <div class="modal-body">
         <div class="settings-block">
-          <h3>Yerel sunucu ve paylaşım tüneli</h3>
+          <h3>Yerel sunucu</h3>
           <div class="field">
-            <label for="serverUrlInput">Yerel Stremio köprüsü</label>
+            <label for="serverUrlInput">Yerel köprü</label>
             <div class="inline-row">
               <input type="text" id="serverUrlInput" value="http://127.0.0.1:11471" />
               <button id="testServerBtn" class="btn secondary">Test et</button>
             </div>
           </div>
           <div class="field">
-            <label for="hostTunnelInput">Paylaşım tüneli (arkadaşların kurulumsuz katılması için)</label>
+            <label for="hostTunnelInput">Paylaşım tüneli (isteğe bağlı)</label>
             <div class="inline-row">
               <input type="text" id="hostTunnelInput" placeholder="https://xxxx.trycloudflare.com" />
               <button id="saveTunnelBtn" class="btn secondary">Kaydet</button>
@@ -469,11 +442,11 @@
 
         <div class="settings-block">
           <h3>Yerel PC kayıt klasörü</h3>
-          <p class="muted-note" id="pcStoragePathNote">Profiller, sohbet geçmişi, fotoğraflar ve eklentiler bilgisayarında saklanır.</p>
+          <p class="muted-note" id="pcStoragePathNote"></p>
         </div>
 
         <div class="settings-block">
-          <h3>Stremio hesabından eklentileri yenile</h3>
+          <h3>Stremio eklentileri</h3>
           <div class="inline-row">
             <input type="email" id="stremioEmailInput" placeholder="Stremio e-posta" />
             <input type="password" id="stremioPassInput" placeholder="Şifre" />
@@ -482,11 +455,7 @@
             <button id="syncStremioAddonsBtn" class="btn primary sm">Eklentileri çek</button>
             <span id="addonSyncStatus" class="status-note"></span>
           </div>
-        </div>
-
-        <div class="settings-block">
-          <h3>Özel eklenti adresi</h3>
-          <div class="inline-row">
+          <div class="inline-row" style="margin-top:10px;">
             <input type="text" id="customAddonInput" placeholder="https://.../manifest.json" />
             <button id="addCustomAddonBtn" class="btn secondary sm">Ekle</button>
           </div>
@@ -496,7 +465,7 @@
     </div>
   </div>
 
-  <!-- LIGHTBOX FOR CHAT PHOTOS -->
+  <!-- PHOTO LIGHTBOX -->
   <div class="lightbox hidden" id="photoLightbox">
     <div class="lightbox-bar">
       <span id="lightboxCaption"></span>
