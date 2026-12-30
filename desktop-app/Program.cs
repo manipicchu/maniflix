@@ -35,9 +35,9 @@ namespace ManiFlixDesktop
 
     internal class ManiFlixForm : Form
     {
-        private const string APP_VERSION = "1.2.0";
-        private const string GITHUB_PAGES_BASE = "https://manipicchu.github.io/maniflix/";
-        private const string VERSION_URL = GITHUB_PAGES_BASE + "version.json";
+        private const string APP_VERSION = "1.2.1";
+        private const string GITHUB_RAW_BASE = "https://raw.githubusercontent.com/manipicchu/maniflix/main/";
+        private const string VERSION_URL = GITHUB_RAW_BASE + "version.json";
         private const string DEFAULT_BROWSER_URL = "https://www.google.com/";
 
         // Video event observer injected into every page opened in the isolated browser view
@@ -412,7 +412,7 @@ namespace ManiFlixDesktop
                         foreach (string rel in files)
                         {
                             if (string.IsNullOrEmpty(rel) || rel.Contains("..")) continue;
-                            string content = DownloadStringWithTimeout(GITHUB_PAGES_BASE + rel + "?t=" + ts, 4500);
+                            string content = DownloadStringWithTimeout(GITHUB_RAW_BASE + rel + "?t=" + ts, 4500);
                             if (string.IsNullOrEmpty(content) || content.Length < 20) continue;
                             string localPath = Path.Combine(appRoot, rel.Replace('/', Path.DirectorySeparatorChar));
                             Directory.CreateDirectory(Path.GetDirectoryName(localPath));
