@@ -1635,11 +1635,6 @@ function bindEvents() {
 async function init() {
   const t0 = Date.now();
   els.splashBar.style.width = '55%';
-  try {
-    const introAudio = new Audio('./assets/maniflix-intro.mp3');
-    introAudio.volume = 0.85;
-    introAudio.play().catch(() => {});
-  } catch {}
 
   const params = new URLSearchParams(location.search);
   const tunnelParam = params.get('tunnel');
