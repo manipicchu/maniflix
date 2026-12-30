@@ -33,10 +33,10 @@
     </div>
 
     <div class="topbar-center">
-      <div id="presencePill" class="room-bar">
+      <button id="presencePill" class="room-bar" type="button" title="Bağlantı ve senkron durumu">
         <span class="dot checking" id="presenceDot"></span>
         <span class="room-code" id="presenceText">Bağlanıyor...</span>
-      </div>
+      </button>
     </div>
 
     <div class="topbar-right">
@@ -56,9 +56,10 @@
   <!-- MAIN STAGE + SIDEBAR -->
   <main class="workspace" id="workspace">
     <section class="theater">
-      <div class="player-shell" id="playerShell">
-        <video id="videoEl" playsinline crossorigin="anonymous"></video>
+      <div class="player-shell is-empty" id="playerShell">
+        <video id="videoEl" playsinline></video>
         <div id="ytPlayerContainer" class="yt-container hidden"></div>
+        <div class="drop-stage-hint hidden" id="dropStageHint">Video (.mp4/.mkv) veya altyazı (.srt/.vtt) bırak</div>
         <div class="reaction-layer" id="reactionLayer" aria-hidden="true"></div>
         <div class="subtitle-overlay" id="subtitleOverlay"></div>
         <div class="prank-ad-overlay hidden" id="prankAdOverlay"></div>
@@ -68,10 +69,22 @@
           <div class="empty-center">
             <img src="./assets/maniflix-logo.png" alt="ManiFlix" class="empty-logo" />
             <div class="empty-actions">
-              <button id="emptyBrowseBtn" class="btn primary">Film / Dizi seç</button>
-              <button id="emptyBrowserBtn" class="btn secondary">Google'da ara</button>
-              <button id="emptyPasteBtn" class="btn quiet">YouTube / Link yapıştır</button>
-              <button id="emptyShareBtn" class="btn quiet">Ekran paylaş</button>
+              <button id="emptyBrowseBtn" class="btn primary">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4l15 8-15 8V4z"/></svg>
+                <span>Film / Dizi seç</span>
+              </button>
+              <button id="emptyBrowserBtn" class="btn secondary">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+                <span>Google'da ara</span>
+              </button>
+              <button id="emptyPasteBtn" class="btn quiet">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                <span>YouTube / Link</span>
+              </button>
+              <button id="emptyShareBtn" class="btn quiet">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+                <span>Ekran paylaş</span>
+              </button>
             </div>
           </div>
         </div>
@@ -145,6 +158,7 @@
             <span id="statSpeed">0.0 MB/s</span>
             <span id="statPeers">0</span>
           </div>
+          <span class="sync-drift-pill hidden" id="syncDriftPill" title="Senkron farkı">±0.0s</span>
         </div>
 
         <div class="dock-avatars" id="dockAvatars" aria-label="Odadaki kullanıcılar"></div>
@@ -171,6 +185,7 @@
       <div class="sidebar-head">
         <div class="sidebar-tabs">
           <button class="stab active" data-tab="chat">Sohbet</button>
+          <button class="stab" data-tab="queue">Sıra <span class="tab-count" id="queueCount">0</span></button>
           <button class="stab" data-tab="members">Odadakiler <span class="tab-count" id="memberCount">1</span></button>
         </div>
         <button id="clearChatBtn" class="text-action" title="Sohbet geçmişini temizle">Temizle</button>
@@ -215,6 +230,20 @@
           <button type="submit" class="btn primary sm">Gönder</button>
         </form>
         <div class="storage-foot hidden" id="chatStorageFoot"></div>
+      </div>
+
+      <div class="tab-panel" id="queueTab">
+        <div class="queue-head-bar">
+          <span class="muted-small">Sıradaki videolar otomatik başlar</span>
+          <button type="button" id="playNextQueueBtn" class="btn secondary sm">Sıradakini aç</button>
+        </div>
+        <div class="queue-list" id="queueList">
+          <div class="muted-note">Sıra boş. Film kaynaklarından veya aşağıdan link ekleyebilirsin.</div>
+        </div>
+        <form class="queue-quick-form" id="queueQuickForm">
+          <input type="text" id="queueQuickInput" placeholder="YouTube, magnet veya video linki..." autocomplete="off" />
+          <button type="submit" class="btn primary sm">Ekle</button>
+        </form>
       </div>
 
       <div class="tab-panel" id="membersTab">
@@ -369,7 +398,10 @@
               <label for="directFileIdxInput">Torrent dosya sırası (boş = otomatik)</label>
               <input type="number" id="directFileIdxInput" placeholder="Otomatik" min="0" />
             </div>
-            <button id="playDirectBtn" class="btn primary">Oynat</button>
+            <div class="inline-actions">
+              <button id="playDirectBtn" class="btn primary">Oynat</button>
+              <button id="queueDirectBtn" class="btn secondary">Sıraya ekle</button>
+            </div>
           </div>
         </div>
       </div>
@@ -462,6 +494,40 @@
             <button id="addCustomAddonBtn" class="btn secondary sm">Ekle</button>
           </div>
           <div id="configuredAddonsList" class="addon-chips"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CONNECTION & SYNC DIAGNOSTICS (SAFE FOR ALL FRIENDS) -->
+  <div class="modal-backdrop hidden" id="diagModal">
+    <div class="modal-card sm">
+      <div class="modal-head">
+        <h2>Bağlantı durumu</h2>
+        <button class="close-x" data-close="diagModal">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="diag-grid">
+          <div class="diag-card">
+            <div class="diag-label">Oda</div>
+            <div class="diag-val" id="diagRoomRole">-</div>
+          </div>
+          <div class="diag-card">
+            <div class="diag-label">Gecikme (Ping)</div>
+            <div class="diag-val" id="diagPing">-</div>
+          </div>
+          <div class="diag-card">
+            <div class="diag-label">Senkron sapması</div>
+            <div class="diag-val" id="diagDrift">-</div>
+          </div>
+          <div class="diag-card">
+            <div class="diag-label">Yayın motoru</div>
+            <div class="diag-val" id="diagEngine">-</div>
+          </div>
+        </div>
+        <div class="inline-actions">
+          <button type="button" id="diagResyncBtn" class="btn primary sm">Şimdi eşitle</button>
+          <button type="button" id="diagReconnectBtn" class="btn secondary sm">Yeniden bağlan</button>
         </div>
       </div>
     </div>

@@ -1,7 +1,8 @@
-# ManiFlix Masaustu Kurucusu (Arkadaslar icin tek tik kurulum)
-# 1) Bilgisayarda Stremio veya Stremio Service yoksa hafif Stremio Service'i otomatik kurar
-# 2) ManiFlix.exe masaustu uygulamasini %LOCALAPPDATA%\ManiFlix konumuna kurar
-# 3) Masaustune ve Baslat Menusune kirmizi ManiFlix ikonuyla kisayol olusturur
+# ManiFlix Masaustu Kurucusu (Tek tik kurulum / guncelleme)
+# - Calisan ManiFlix.exe varsa kapatir
+# - Stremio Service veya WebView2 Runtime eksikse kurar
+# - js/ ve assets/ klasorlerini js\js ic ice kopyalamadan temizce gunceller (local-data korunur!)
+# - Masaustu ve Baslat Menusune kirmizi ManiFlix ikonuyla kisayol olusturur
 
 $ErrorActionPreference = 'Stop'
 $srcDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -11,27 +12,64 @@ Write-Host "=======================================" -ForegroundColor Red
 Write-Host "  ManiFlix Masaustu Uygulamasi Kurulum" -ForegroundColor Red
 Write-Host "=======================================" -ForegroundColor Red
 
-# 1. Check Stremio or Stremio Service
-$hasStremio = (Test-Path "$env:LOCALAPPDATA\Programs\Stremio\stremio-runtime.exe") -or
-              (Test-Path "$env:LOCALAPPDATA\Programs\StremioService\stremio-service.exe")
+# 0. Stop any running ManiFlix instance cleanly before overwriting files
+$running = Get-Process -Name "ManiFlix" -ErrorAction SilentlyContinue
+if ($running) {
+    Write-Host "[0/4] Acik ManiFlix kapatiliyor..." -ForegroundColor Yellow
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+}
+
+# 1. Check WebView2 Runtime
+$wv2Keys = @(
+    "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+    "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+    "HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+)
+$hasWebView2 = $false
+foreach ($k in $wv2Keys) {
+    if (Test-Path $k) { $hasWebView2 = $true; break }
+}
+if (-not $hasWebView2) {
+    Write-Host "[1/4] WebView2 Runtime kuruluyor..." -ForegroundColor Yellow
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        winget install --id Microsoft.EdgeWebView2Runtime --exact --accept-package-agreements --accept-source-agreements --silent
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Not: WebView2 kurulumu atlandi (kod $LASTEXITCODE)." -ForegroundColor Yellow
+        }
+    }
+} else {
+    Write-Host "[1/4] WebView2 Runtime hazir." -ForegroundColor Green
+}
+
+# 2. Check Stremio or Stremio Service across all known Windows install paths
+$stremioPaths = @(
+    "$env:LOCALAPPDATA\Programs\Stremio\stremio-runtime.exe",
+    "$env:LOCALAPPDATA\Programs\StremioService\stremio-service.exe",
+    "$env:LOCALAPPDATA\Programs\Stremio Service\stremio-service.exe",
+    "$env:LOCALAPPDATA\StremioService\stremio-service.exe",
+    "$env:LOCALAPPDATA\Programs\LNV\Stremio-4\stremio-runtime.exe",
+    "$env:ProgramFiles\StremioService\stremio-service.exe",
+    "${env:ProgramFiles(x86)}\StremioService\stremio-service.exe"
+)
+$hasStremio = ($stremioPaths | Where-Object { Test-Path $_ } | Select-Object -First 1) -ne $null
 
 if (-not $hasStremio) {
-    Write-Host "[1/3] Arka plan yayin motoru (Stremio Service) kuruluyor..." -ForegroundColor Yellow
+    Write-Host "[2/4] Arka plan yayin motoru (Stremio Service) kuruluyor..." -ForegroundColor Yellow
     if (Get-Command winget -ErrorAction SilentlyContinue) {
-        try {
-            winget install --id Stremio.StremioService --exact --accept-package-agreements --accept-source-agreements --silent
-        } catch {
-            Write-Host "Not: Stremio Service kurulumu atlandi, uygulama yine de acilacak." -ForegroundColor Yellow
+        winget install --id Stremio.StremioService --exact --accept-package-agreements --accept-source-agreements --silent
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "UYARI: Stremio Service winget ile kurulamadi (kod $LASTEXITCODE). Google ve YouTube yine de calisir; film/dizi icin https://www.stremio.com/downloads adresinden Stremio Service kurabilirsin." -ForegroundColor Yellow
         }
     } else {
         Write-Host "UYARI: winget bulunamadi. Film/dizi icin https://www.stremio.com/downloads adresinden Stremio Service kurabilirsin." -ForegroundColor Yellow
     }
 } else {
-    Write-Host "[1/3] Stremio yayin motoru zaten kurulu." -ForegroundColor Green
+    Write-Host "[2/4] Stremio yayin motoru zaten kurulu." -ForegroundColor Green
 }
 
-# 2. Copy ManiFlix desktop app files (excluding owner.flag and personal local-data!)
-Write-Host "[2/3] ManiFlix dosyalari kopyalaniyor: $installDir" -ForegroundColor Yellow
+# 3. Copy ManiFlix desktop app files cleanly (fixes js\js nesting bug, preserves local-data!)
+Write-Host "[3/4] ManiFlix dosyalari kopyalaniyor: $installDir" -ForegroundColor Yellow
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 
 $filesToCopy = @(
@@ -41,21 +79,26 @@ $filesToCopy = @(
     "WebView2Loader.dll",
     "host-bridge.js",
     "version.txt",
+    "version.json",
     "index.html",
-    "styles.css",
-    "app-url.txt"
+    "styles.css"
 )
 foreach ($f in $filesToCopy) {
     $p = Join-Path $srcDir $f
     if (Test-Path $p) { Copy-Item $p (Join-Path $installDir $f) -Force }
 }
+
 foreach ($d in @("js", "assets")) {
-    $dp = Join-Path $srcDir $d
-    if (Test-Path $dp) { Copy-Item $dp (Join-Path $installDir $d) -Recurse -Force }
+    $srcSub = Join-Path $srcDir $d
+    $dstSub = Join-Path $installDir $d
+    if (Test-Path $srcSub) {
+        if (Test-Path $dstSub) { Remove-Item $dstSub -Recurse -Force -ErrorAction SilentlyContinue }
+        Copy-Item $srcSub $dstSub -Recurse -Force
+    }
 }
 
-# 3. Create Desktop & Start Menu shortcuts with ManiFlix icon
-Write-Host "[3/3] Masaustu kisayolu olusturuluyor..." -ForegroundColor Yellow
+# 4. Create Desktop & Start Menu shortcuts with ManiFlix icon
+Write-Host "[4/4] Masaustu kisayolu olusturuluyor..." -ForegroundColor Yellow
 $exePath = Join-Path $installDir "ManiFlix.exe"
 $icoPath = Join-Path $installDir "assets\maniflix.ico"
 $wsh = New-Object -ComObject WScript.Shell
@@ -77,5 +120,5 @@ $sc2.Description = "ManiFlix"
 $sc2.Save()
 
 Write-Host ""
-Write-Host "Kurulum tamamlandi! Masaustundeki ManiFlix ikonundan acabilirsin." -ForegroundColor Green
-Start-Process $exePath
+Write-Host "Kurulum tamamlandi! ManiFlix aciliyor..." -ForegroundColor Green
+Start-Process -FilePath $exePath -WorkingDirectory $installDir

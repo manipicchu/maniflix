@@ -1,6 +1,10 @@
 // ManiFlix Zero-Backend WebRTC P2P Room Engine (PeerJS Star Topology)
-// Fixed Kumanda authority: ONLY the current controllerId emits sync pulses (zero host/guest fighting!),
-// deduplicated media loads, clean auto-host election, and owner-only broadcast ads.
+// Features:
+// - NTP-style clock offset measurement (eliminates PC clock-skew drift!)
+// - Atomic guest Kumanda auto-take on media/browser actions (zero dropped broadcasts!)
+// - Exponential-backoff reconnect + peer.reconnect() + STUN/TURN for CGNAT friends
+// - Shared Watch Queue (playlist) synced across the room
+// - Change-guarded member updates (zero 15s base64 avatar flood!)
 
 const PEER_PREFIX = 'maniflix-wp-v1-';
 export const MAIN_ROOM_CODE = 'MANI-EKIP';
@@ -8,6 +12,16 @@ const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  {
+    urls: 'turn:openrelay.metered.ca:80',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
 ];
 
 const AVATAR_COLORS = ['#d92027', '#e5a93c', '#5b8fb9', '#4e9a75', '#a67c52', '#8b6f9e'];
@@ -24,7 +38,9 @@ export class RoomSync {
     this.peer = null;
     this.role = 'solo'; // 'solo' | 'host' | 'guest'
     this.roomCode = null;
+    this.targetRoomCode = MAIN_ROOM_CODE;
     this.selfId = null;
+    this.profileId = '';
     this.nickname = '';
     this.bio = '';
     this.avatarColor = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
@@ -33,9 +49,16 @@ export class RoomSync {
     this.connections = new Map();
     this.hostConn = null;
     this.members = new Map();
+
+    // NTP clock offset & RTT telemetry
     this.rttMs = 0;
+    this.clockOffsetMs = 0; // hostNow - localNow
+    this.hasClockSample = false;
+    this.lastPongAt = 0;
+
     this.heartbeatTimer = null;
     this.autoReconnectTimer = null;
+    this.reconnectAttempt = 0;
 
     this.controllerId = null;
     this.remoteLocked = false;
@@ -44,17 +67,24 @@ export class RoomSync {
     this.localEngineOnline = false;
     this.isOwner = false;
 
+    this.queue = [];
     this._pendingStreamRequests = new Map();
+    this._remoteWaiters = [];
     this.localScreenStream = null;
-    this.mediaCalls = new Map(); // peerId -> MediaConnection
+    this.mediaCalls = new Map();
   }
 
   setOwner(flag) {
     this.isOwner = !!flag;
   }
 
+  getHostNow() {
+    return Date.now() + (this.role === 'guest' && this.hasClockSample ? this.clockOffsetMs : 0);
+  }
+
   setProfile(profile) {
     if (!profile) return;
+    this.profileId = profile.id || this.profileId || '';
     this.nickname = (profile.name || '').trim().slice(0, 28) || 'Misafir';
     this.bio = (profile.bio || '').trim().slice(0, 80);
     this.avatarColor = profile.color || this.avatarColor;
@@ -81,12 +111,23 @@ export class RoomSync {
     }
   }
 
+  // Only broadcast when status actually CHANGES (fixes 15s base64 avatar flood!)
   setLocalEngineStatus(online) {
-    this.localEngineOnline = !!online;
+    const next = !!online;
+    if (next === this.localEngineOnline) return;
+    this.localEngineOnline = next;
     if (this.selfId && this.members.has(this.selfId)) {
-      this.members.get(this.selfId).hasLocalEngine = this.localEngineOnline;
+      this.members.get(this.selfId).hasLocalEngine = next;
       if (this.role === 'host') this._broadcastMembers();
-      else if (this.role === 'guest') this._sendToHost({ type: 'member_update', hasLocalEngine: this.localEngineOnline });
+      else if (this.role === 'guest') this._sendToHost({ type: 'member_update', hasLocalEngine: next });
+    }
+  }
+
+  reportLocalDrift(driftMs) {
+    const rounded = Math.round(Number(driftMs) || 0);
+    if (this.selfId && this.members.has(this.selfId)) {
+      this.members.get(this.selfId).driftMs = rounded;
+      this.members.get(this.selfId).rttMs = this.rttMs;
     }
   }
 
@@ -126,7 +167,7 @@ export class RoomSync {
     if (this.role === 'solo') return true;
     if (this.role === 'host') {
       this.controllerId = this.selfId;
-      this._broadcastRemoteState(`${this.nickname} kumandayı aldı.`);
+      this._broadcastRemoteState();
       return true;
     }
     if (this.remoteLocked) {
@@ -137,11 +178,39 @@ export class RoomSync {
     return true;
   }
 
+  // Awaits host confirmation (up to 1.2s) so guest broadcasts are NEVER silently dropped!
+  ensureRemoteAsync() {
+    if (this.hasRemote()) return Promise.resolve(true);
+    if (this.remoteLocked && this.role === 'guest') {
+      this.cb.onRemoteDenied?.('Kumanda kilitli.');
+      return Promise.resolve(false);
+    }
+    if (this.role === 'host') {
+      this.takeRemote();
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this._remoteWaiters = this._remoteWaiters.filter((w) => w.resolve !== resolve);
+        resolve(this.hasRemote());
+      }, 1200);
+      this._remoteWaiters.push({ resolve, timer });
+      this._sendToHost({ type: 'take_remote' });
+    });
+  }
+
+  _resolveRemoteWaiters(granted) {
+    const list = this._remoteWaiters.splice(0);
+    list.forEach((w) => {
+      clearTimeout(w.timer);
+      w.resolve(granted);
+    });
+  }
+
   giveRemoteTo(targetPeerId) {
     if (this.role !== 'host' || !this.members.has(targetPeerId)) return;
     this.controllerId = targetPeerId;
-    const target = this.members.get(targetPeerId);
-    this._broadcastRemoteState(`Kumanda ${target.name} kullanıcısına geçti.`);
+    this._broadcastRemoteState();
   }
 
   requestStreamsFromHost(mediaType, videoId) {
@@ -157,16 +226,38 @@ export class RoomSync {
     });
   }
 
+  // ---- PERSISTENT AUTO-RECONNECTING ROOM JOIN / HOST ----
   async joinOrHostMainRoom(code = MAIN_ROOM_CODE) {
-    const roomCode = normalizeRoomCode(code) || MAIN_ROOM_CODE;
+    this.targetRoomCode = normalizeRoomCode(code) || MAIN_ROOM_CODE;
     try {
-      return await this.createRoom(roomCode);
+      const res = await this.createRoom(this.targetRoomCode);
+      this.reconnectAttempt = 0;
+      return res;
     } catch (err) {
       if (/dolu|unavailable/i.test(err?.message || '')) {
-        return await this.joinRoom(roomCode);
+        try {
+          const res = await this.joinRoom(this.targetRoomCode);
+          this.reconnectAttempt = 0;
+          return res;
+        } catch {
+          this._scheduleReconnect();
+          return null;
+        }
       }
-      throw err;
+      this._scheduleReconnect();
+      return null;
     }
+  }
+
+  _scheduleReconnect() {
+    if (this.autoReconnectTimer) clearTimeout(this.autoReconnectTimer);
+    this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 6);
+    const baseDelay = Math.min(15000, 1200 * Math.pow(1.7, this.reconnectAttempt - 1));
+    const jitter = Math.floor(Math.random() * 900);
+    this.cb.onConnectionState?.('reconnecting');
+    this.autoReconnectTimer = setTimeout(() => {
+      this.joinOrHostMainRoom(this.targetRoomCode).catch(() => {});
+    }, baseDelay + jitter);
   }
 
   async createRoom(code = MAIN_ROOM_CODE) {
@@ -190,9 +281,12 @@ export class RoomSync {
         this.roomCode = roomCode;
         this.selfId = id;
         this.controllerId = id;
+        this.clockOffsetMs = 0;
+        this.hasClockSample = true;
         this.members.clear();
         this.members.set(id, {
           id,
+          profileId: this.profileId,
           name: this.nickname || 'Misafir',
           bio: this.bio,
           color: this.avatarColor,
@@ -200,14 +294,22 @@ export class RoomSync {
           role: 'host',
           buffering: false,
           hasLocalEngine: this.localEngineOnline,
+          rttMs: 0,
+          driftMs: 0,
         });
 
         peer.on('connection', (conn) => this._handleIncomingGuest(conn));
         peer.on('call', (call) => this._handleIncomingCall(call));
+        peer.on('disconnected', () => {
+          if (this.peer && !this.peer.destroyed) {
+            try { this.peer.reconnect(); } catch {}
+          }
+        });
         this._startHeartbeatLoop();
         this.cb.onRoomJoined?.({ role: 'host', roomCode });
         this.cb.onRemoteChange?.({ controllerId: this.controllerId, remoteLocked: this.remoteLocked, autoPauseBuffer: this.autoPauseBuffer });
         this.cb.onMembersChange?.(this.getMembersArray());
+        this.cb.onQueueChange?.(this.queue);
         resolve({ role: 'host', roomCode });
       });
 
@@ -239,11 +341,17 @@ export class RoomSync {
           this.leaveRoom(true);
           reject(new Error('Odaya bağlanılamadı.'));
         }
-      }, 12000);
+      }, 10000);
 
       peer.on('open', (id) => {
         this.selfId = id;
         peer.on('call', (call) => this._handleIncomingCall(call));
+        peer.on('disconnected', () => {
+          if (this.peer && !this.peer.destroyed) {
+            try { this.peer.reconnect(); } catch {}
+          }
+        });
+
         const conn = peer.connect(hostPeerId, { reliable: true });
         this.hostConn = conn;
 
@@ -253,14 +361,18 @@ export class RoomSync {
           settled = true;
           this.role = 'guest';
           this.roomCode = roomCode;
+          this.lastPongAt = Date.now();
           conn.send({
             type: 'hello',
+            profileId: this.profileId,
             name: this.nickname || 'Misafir',
             bio: this.bio,
             color: this.avatarColor,
             avatarDataUrl: this.avatarDataUrl,
             hasLocalEngine: this.localEngineOnline,
+            isOwner: this.isOwner,
           });
+          this._sendToHost({ type: 'ping', t0: Date.now() });
           this._startHeartbeatLoop();
           this.cb.onRoomJoined?.({ role: 'guest', roomCode });
           resolve({ role: 'guest', roomCode });
@@ -269,10 +381,8 @@ export class RoomSync {
         conn.on('data', (msg) => this._handleMessageFromHost(msg));
         conn.on('close', () => {
           this.leaveRoom(true);
-          const jitter = 400 + Math.floor(Math.random() * 800);
-          this.autoReconnectTimer = setTimeout(() => {
-            this.joinOrHostMainRoom(MAIN_ROOM_CODE).catch(() => this.cb.onRoomLeft?.());
-          }, jitter);
+          this.cb.onRoomLeft?.();
+          this._scheduleReconnect();
         });
         conn.on('error', (err) => {
           if (!settled) {
@@ -297,16 +407,19 @@ export class RoomSync {
     this.stopScreenShare(true);
     if (this.autoReconnectTimer) { clearTimeout(this.autoReconnectTimer); this.autoReconnectTimer = null; }
     if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
+    this._resolveRemoteWaiters(false);
     this._pendingStreamRequests.forEach((p) => { clearTimeout(p.timer); p.reject(new Error('Bağlantı kapandı')); });
     this._pendingStreamRequests.clear();
     this.connections.forEach((c) => { try { c.close(); } catch {} });
     this.connections.clear();
-    if (this.hostConn) { try { this.hostConn.close(); } catch {} this.hostConn = null; }
-    if (this.peer) { try { this.peer.destroy(); } catch {} this.peer = null; }
+    if (this.hostConn) { const hc = this.hostConn; this.hostConn = null; try { hc.close(); } catch {} }
+    if (this.peer) { const p = this.peer; this.peer = null; try { p.destroy(); } catch {} }
     const wasInRoom = this.role !== 'solo';
     this.role = 'solo';
     this.roomCode = null;
     this.controllerId = null;
+    this.hostTunnelUrl = '';
+    this.hasClockSample = false;
     this.members.clear();
     if (wasInRoom && !silent) this.cb.onRoomLeft?.();
   }
@@ -320,8 +433,9 @@ export class RoomSync {
     const loadId = mediaDescriptor.loadId || `ld_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const media = { ...mediaDescriptor, loadId };
     if (this.role === 'host') {
-      this._broadcast({ type: 'load_media', media, hostTunnelUrl: this.hostTunnelUrl, sentAt: Date.now() });
-    } else if (this.role === 'guest' && this.hasRemote()) {
+      this._broadcast({ type: 'load_media', media, hostTunnelUrl: this.hostTunnelUrl, sentAt: this.getHostNow() });
+    } else if (this.role === 'guest') {
+      // Host atomically grants Kumanda if unlocked, preventing race-dropped media loads!
       this._sendToHost({ type: 'request_load_media', media });
     }
     return media;
@@ -329,9 +443,10 @@ export class RoomSync {
 
   broadcastPlaybackState(state) {
     if (!this.hasRemote()) return;
-    const payload = { type: 'playback_state', ...state, senderId: this.selfId, sentAt: Date.now() };
+    const sentAt = this.getHostNow();
+    const payload = { type: 'playback_state', ...state, senderId: this.selfId, sentAt };
     if (this.role === 'host') this._broadcast(payload);
-    else if (this.role === 'guest') this._sendToHost({ type: 'controller_playback', ...state, sentAt: Date.now() });
+    else if (this.role === 'guest') this._sendToHost({ type: 'controller_playback', ...state, sentAt });
   }
 
   broadcastSubtitle(subPayload) {
@@ -340,11 +455,59 @@ export class RoomSync {
     else if (this.role === 'guest') this._sendToHost({ type: 'request_subtitle_update', subtitle: subPayload });
   }
 
+  // ---- SHARED WATCH QUEUE ----
+  addToQueue(media) {
+    if (!media) return;
+    const item = {
+      qId: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      addedBy: this.nickname || 'Misafir',
+      media,
+    };
+    if (this.role === 'solo') {
+      this.queue.push(item);
+      this.cb.onQueueChange?.(this.queue);
+    } else if (this.role === 'host') {
+      this.queue.push(item);
+      this._broadcastQueue();
+    } else if (this.role === 'guest') {
+      this._sendToHost({ type: 'queue_add', item });
+    }
+  }
+
+  removeFromQueue(qId) {
+    if (!qId) return;
+    if (this.role === 'solo') {
+      this.queue = this.queue.filter((x) => x.qId !== qId);
+      this.cb.onQueueChange?.(this.queue);
+    } else if (this.role === 'host') {
+      this.queue = this.queue.filter((x) => x.qId !== qId);
+      this._broadcastQueue();
+    } else if (this.role === 'guest') {
+      this._sendToHost({ type: 'queue_remove', qId });
+    }
+  }
+
+  shiftQueueNext() {
+    if (!this.queue.length) return null;
+    const next = this.queue[0];
+    this.removeFromQueue(next.qId);
+    return next.media;
+  }
+
+  _broadcastQueue() {
+    this.cb.onQueueChange?.(this.queue);
+    this._broadcast({ type: 'queue_update', queue: this.queue });
+  }
+
   // ---- ISOLATED BUILT-IN GOOGLE BROWSER P2P SYNC ----
   broadcastBrowserUrl(url) {
-    if (!this.hasRemote() || !url) return;
-    if (this.role === 'host') this._broadcast({ type: 'browser_url', url, senderId: this.selfId });
-    else if (this.role === 'guest') this._sendToHost({ type: 'controller_browser_url', url });
+    if (!url) return;
+    if (this.role === 'host') {
+      if (!this.hasRemote()) return;
+      this._broadcast({ type: 'browser_url', url, senderId: this.selfId });
+    } else if (this.role === 'guest') {
+      this._sendToHost({ type: 'controller_browser_url', url });
+    }
   }
 
   broadcastBrowserClose() {
@@ -361,9 +524,12 @@ export class RoomSync {
   }
 
   sendBuffering(isBuffering) {
-    if (this.selfId && this.members.has(this.selfId)) this.members.get(this.selfId).buffering = isBuffering;
+    const next = !!isBuffering;
+    const selfMember = this.selfId ? this.members.get(this.selfId) : null;
+    if (selfMember && selfMember.buffering === next) return; // avoid redundant broadcasts!
+    if (selfMember) selfMember.buffering = next;
     if (this.role === 'host') this._broadcastMembers();
-    else if (this.role === 'guest') this._sendToHost({ type: 'buffering', buffering: isBuffering });
+    else if (this.role === 'guest') this._sendToHost({ type: 'buffering', buffering: next });
   }
 
   sendChat(text, imageDataUrl = '') {
@@ -417,7 +583,7 @@ export class RoomSync {
     else this.cb.onPrankAdStop?.();
   }
 
-  // ---- P2P 1080p SCREEN / TAB SHARE (Google / any website / live stream!) ----
+  // ---- P2P 1080p SCREEN / TAB SHARE ----
   startScreenShare(stream) {
     this.stopScreenShare(true);
     this.localScreenStream = stream;
@@ -456,12 +622,8 @@ export class RoomSync {
   _handleIncomingCall(call) {
     try {
       call.answer();
-      call.on('stream', (remoteStream) => {
-        this.cb.onRemoteScreenStream?.(remoteStream, call.peer);
-      });
-      call.on('close', () => {
-        this.cb.onRemoteScreenEnded?.(call.peer);
-      });
+      call.on('stream', (remoteStream) => this.cb.onRemoteScreenStream?.(remoteStream, call.peer));
+      call.on('close', () => this.cb.onRemoteScreenEnded?.(call.peer));
     } catch {}
   }
 
@@ -469,25 +631,32 @@ export class RoomSync {
     if (this.role === 'guest') this._sendToHost({ type: 'request_sync' });
     else if (this.role === 'host') {
       const snap = this.cb.getHostSnapshot?.();
-      if (snap) this._broadcast({ type: 'sync_pulse', ...snap, sentAt: Date.now() });
+      if (snap) this._broadcast({ type: 'sync_pulse', ...snap, sentAt: this.getHostNow() });
     }
   }
 
-  // ---- UNIFIED HEARTBEAT (ONLY current Kumanda holder emits sync_pulse!) ----
+  // ---- HEARTBEAT + PING WATCHDOG + CLOCK OFFSET ----
   _startHeartbeatLoop() {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = setInterval(() => {
       if (this.role === 'guest') {
+        if (this.lastPongAt > 0 && Date.now() - this.lastPongAt > 14000) {
+          // Dead zombie connection detected -> trigger clean reconnect!
+          this.leaveRoom(true);
+          this.cb.onRoomLeft?.();
+          this._scheduleReconnect();
+          return;
+        }
         this._sendToHost({ type: 'ping', t0: Date.now() });
       }
-      // ONLY whoever holds the Kumanda broadcasts playback time!
       if (!this.hasRemote()) return;
       const snap = this.cb.getHostSnapshot?.();
       if (!snap || !snap.hasMedia) return;
+      const sentAt = this.getHostNow();
       if (this.role === 'host' && this.connections.size > 0) {
-        this._broadcast({ type: 'sync_pulse', isPlaying: snap.isPlaying, currentTime: snap.currentTime, playbackRate: snap.playbackRate, sentAt: Date.now() });
+        this._broadcast({ type: 'sync_pulse', isPlaying: snap.isPlaying, currentTime: snap.currentTime, playbackRate: snap.playbackRate, sentAt });
       } else if (this.role === 'guest') {
-        this._sendToHost({ type: 'controller_sync_pulse', isPlaying: snap.isPlaying, currentTime: snap.currentTime, playbackRate: snap.playbackRate, sentAt: Date.now() });
+        this._sendToHost({ type: 'controller_sync_pulse', isPlaying: snap.isPlaying, currentTime: snap.currentTime, playbackRate: snap.playbackRate, sentAt });
       }
     }, 2800);
   }
@@ -496,14 +665,15 @@ export class RoomSync {
   _handleIncomingGuest(conn) {
     conn.on('data', (msg) => this._handleMessageFromGuest(conn, msg));
     conn.on('close', () => {
-      const member = this.members.get(conn.peer);
       this.connections.delete(conn.peer);
       this.members.delete(conn.peer);
+      this.cb.onRemoteScreenEnded?.(conn.peer);
       if (this.controllerId === conn.peer || !this.members.has(this.controllerId)) {
         this.controllerId = this.selfId;
         this._broadcastRemoteState();
       }
       this._broadcastMembers();
+      this.cb.onGuestBuffering?.(this.getMembersArray());
     });
   }
 
@@ -511,9 +681,21 @@ export class RoomSync {
     if (!msg || typeof msg !== 'object') return;
     switch (msg.type) {
       case 'hello': {
+        // Deduplicate ghost sessions with the exact same profileId (e.g. fast reload / reconnect)
+        if (msg.profileId) {
+          for (const [existingPeerId, existingMember] of this.members.entries()) {
+            if (existingPeerId !== this.selfId && existingPeerId !== conn.peer && existingMember.profileId === msg.profileId) {
+              const staleConn = this.connections.get(existingPeerId);
+              this.connections.delete(existingPeerId);
+              this.members.delete(existingPeerId);
+              if (staleConn) { try { staleConn.close(); } catch {} }
+            }
+          }
+        }
         this.connections.set(conn.peer, conn);
         const member = {
           id: conn.peer,
+          profileId: msg.profileId || '',
           name: (msg.name || 'Misafir').slice(0, 28),
           bio: (msg.bio || '').slice(0, 80),
           color: msg.color || AVATAR_COLORS[0],
@@ -521,6 +703,9 @@ export class RoomSync {
           role: 'guest',
           buffering: false,
           hasLocalEngine: !!msg.hasLocalEngine,
+          isOwner: !!msg.isOwner,
+          rttMs: 0,
+          driftMs: 0,
         };
         this.members.set(conn.peer, member);
         this._broadcastMembers();
@@ -533,21 +718,21 @@ export class RoomSync {
           remoteLocked: this.remoteLocked,
           autoPauseBuffer: this.autoPauseBuffer,
           members: this.getMembersArray(),
+          queue: this.queue,
           snapshot: snap,
-          sentAt: Date.now(),
+          hostNow: Date.now(),
         });
         break;
       }
       case 'ping':
-        conn.send({ type: 'pong', t0: msg.t0 });
+        conn.send({ type: 'pong', t0: msg.t0, hostNow: Date.now() });
         break;
       case 'take_remote': {
         if (this.remoteLocked) {
           conn.send({ type: 'remote_denied', reason: 'Kumanda şu an kilitli.' });
         } else {
           this.controllerId = conn.peer;
-          const m = this.members.get(conn.peer);
-          this._broadcastRemoteState(`${m?.name || 'Misafir'} kumandayı aldı.`);
+          this._broadcastRemoteState();
         }
         break;
       }
@@ -574,10 +759,10 @@ export class RoomSync {
       }
       case 'buffering': {
         const m = this.members.get(conn.peer);
-        if (m) {
+        if (m && m.buffering !== !!msg.buffering) {
           m.buffering = !!msg.buffering;
           this._broadcastMembers();
-          this.cb.onGuestBuffering?.(m, !!msg.buffering);
+          this.cb.onGuestBuffering?.(this.getMembersArray());
         }
         break;
       }
@@ -600,14 +785,31 @@ export class RoomSync {
         break;
       }
       case 'owner_prank_ad': {
+        const sender = this.members.get(conn.peer);
+        if (!sender?.isOwner) break; // Reject forged prank ads from non-owners
         const out = { type: 'prank_ad', adId: msg.adId, durationSec: msg.durationSec || 15 };
         this.cb.onPrankAd?.(out);
         this._broadcast(out);
         break;
       }
-      case 'owner_prank_ad_stop':
+      case 'owner_prank_ad_stop': {
+        const sender = this.members.get(conn.peer);
+        if (!sender?.isOwner) break;
         this.cb.onPrankAdStop?.();
         this._broadcast({ type: 'prank_ad_stop' });
+        break;
+      }
+      case 'queue_add':
+        if (msg.item && msg.item.media) {
+          this.queue.push(msg.item);
+          this._broadcastQueue();
+        }
+        break;
+      case 'queue_remove':
+        if (msg.qId) {
+          this.queue = this.queue.filter((x) => x.qId !== msg.qId);
+          this._broadcastQueue();
+        }
         break;
       case 'screen_share_state':
         this._broadcast(msg, conn.peer);
@@ -618,16 +820,23 @@ export class RoomSync {
         if (this.controllerId === conn.peer) {
           const relayType = msg.type === 'controller_playback' ? 'playback_state' : 'sync_pulse';
           const out = { type: relayType, isPlaying: msg.isPlaying, currentTime: msg.currentTime, playbackRate: msg.playbackRate, action: msg.action, sentAt: msg.sentAt || Date.now() };
-          this.cb.onRemotePlaybackState?.(out, 0);
+          this.cb.onRemotePlaybackState?.(out, 0, 0);
           this._broadcast(out, conn.peer);
         }
         break;
       case 'request_load_media':
-        if (this.controllerId === conn.peer && msg.media) {
-          // Relay to all other guests AND load on Host (sender already loading or gets same loadId)
-          this._broadcast({ type: 'load_media', media: msg.media, hostTunnelUrl: this.hostTunnelUrl, sentAt: Date.now() }, conn.peer);
-          this.cb.onRemoteLoadMedia?.(msg.media, this.hostTunnelUrl, null);
+        if (!msg.media) break;
+        // Atomically grant Kumanda if unlocked so guest media selection NEVER gets dropped!
+        if (this.controllerId !== conn.peer) {
+          if (this.remoteLocked) {
+            conn.send({ type: 'remote_denied', reason: 'Kumanda şu an kilitli.' });
+            break;
+          }
+          this.controllerId = conn.peer;
+          this._broadcastRemoteState();
         }
+        this._broadcast({ type: 'load_media', media: msg.media, hostTunnelUrl: this.hostTunnelUrl, sentAt: Date.now() }, conn.peer);
+        this.cb.onRemoteLoadMedia?.(msg.media, this.hostTunnelUrl, null);
         break;
       case 'request_subtitle_update':
         if (this.controllerId === conn.peer) {
@@ -636,10 +845,17 @@ export class RoomSync {
         }
         break;
       case 'controller_browser_url':
-        if (this.controllerId === conn.peer && msg.url) {
-          this.cb.onRemoteBrowserUrl?.(msg.url);
-          this._broadcast({ type: 'browser_url', url: msg.url, senderId: conn.peer }, conn.peer);
+        if (!msg.url) break;
+        if (this.controllerId !== conn.peer) {
+          if (this.remoteLocked) {
+            conn.send({ type: 'remote_denied', reason: 'Kumanda şu an kilitli.' });
+            break;
+          }
+          this.controllerId = conn.peer;
+          this._broadcastRemoteState();
         }
+        this.cb.onRemoteBrowserUrl?.(msg.url);
+        this._broadcast({ type: 'browser_url', url: msg.url, senderId: conn.peer }, conn.peer);
         break;
       case 'controller_browser_close':
         if (this.controllerId === conn.peer) {
@@ -662,8 +878,8 @@ export class RoomSync {
     }
   }
 
-  _broadcastRemoteState(notice = '') {
-    const payload = { type: 'remote_state', controllerId: this.controllerId, remoteLocked: this.remoteLocked, autoPauseBuffer: this.autoPauseBuffer, notice };
+  _broadcastRemoteState() {
+    const payload = { type: 'remote_state', controllerId: this.controllerId, remoteLocked: this.remoteLocked, autoPauseBuffer: this.autoPauseBuffer };
     this.cb.onRemoteChange?.(payload);
     this._broadcast(payload);
   }
@@ -689,17 +905,35 @@ export class RoomSync {
   _handleMessageFromHost(msg) {
     if (!msg || typeof msg !== 'object') return;
     switch (msg.type) {
-      case 'pong':
-        this.rttMs = Math.max(0, Date.now() - msg.t0);
+      case 'pong': {
+        const now = Date.now();
+        this.lastPongAt = now;
+        this.rttMs = Math.max(0, now - msg.t0);
+        if (typeof msg.hostNow === 'number') {
+          const sampleOffset = msg.hostNow - (msg.t0 + this.rttMs / 2);
+          this.clockOffsetMs = this.hasClockSample
+            ? Math.round(this.clockOffsetMs * 0.75 + sampleOffset * 0.25)
+            : Math.round(sampleOffset);
+          this.hasClockSample = true;
+        }
+        this.cb.onTelemetryUpdate?.({ rttMs: this.rttMs, clockOffsetMs: this.clockOffsetMs });
         break;
+      }
       case 'welcome':
+        this.lastPongAt = Date.now();
+        if (typeof msg.hostNow === 'number') {
+          this.clockOffsetMs = Math.round(msg.hostNow - Date.now());
+          this.hasClockSample = true;
+        }
         this.hostTunnelUrl = msg.hostTunnelUrl || '';
         this.controllerId = msg.controllerId || null;
         this.remoteLocked = !!msg.remoteLocked;
         this.autoPauseBuffer = !!msg.autoPauseBuffer;
+        this.queue = Array.isArray(msg.queue) ? msg.queue : [];
         this.members.clear();
         (msg.members || []).forEach((m) => this.members.set(m.id, m));
         this.cb.onMembersChange?.(this.getMembersArray());
+        this.cb.onQueueChange?.(this.queue);
         this.cb.onRemoteChange?.({ controllerId: this.controllerId, remoteLocked: this.remoteLocked, autoPauseBuffer: this.autoPauseBuffer });
         this.cb.onTunnelUpdate?.(this.hostTunnelUrl);
         if (msg.snapshot?.media) this.cb.onRemoteLoadMedia?.(msg.snapshot.media, this.hostTunnelUrl, msg.snapshot);
@@ -710,10 +944,16 @@ export class RoomSync {
         this.controllerId = msg.controllerId;
         this.remoteLocked = !!msg.remoteLocked;
         this.autoPauseBuffer = !!msg.autoPauseBuffer;
+        this._resolveRemoteWaiters(this.controllerId === this.selfId);
         this.cb.onRemoteChange?.(msg);
         break;
       case 'remote_denied':
+        this._resolveRemoteWaiters(false);
         this.cb.onRemoteDenied?.(msg.reason || 'Kumanda alınamadı.');
+        break;
+      case 'queue_update':
+        this.queue = Array.isArray(msg.queue) ? msg.queue : [];
+        this.cb.onQueueChange?.(this.queue);
         break;
       case 'streams_response': {
         const pending = this._pendingStreamRequests.get(msg.reqId);
@@ -740,7 +980,7 @@ export class RoomSync {
         break;
       case 'playback_state':
       case 'sync_pulse':
-        if (!this.hasRemote()) this.cb.onRemotePlaybackState?.(msg, this.rttMs / 2);
+        if (!this.hasRemote()) this.cb.onRemotePlaybackState?.(msg, this.rttMs / 2, this.clockOffsetMs);
         break;
       case 'subtitle_update':
         this.cb.onRemoteSubtitle?.(msg.subtitle);

@@ -46,6 +46,7 @@ const els = {
   splashBar: $('splashBar'),
 
   workspace: $('workspace'),
+  presencePill: $('presencePill'),
   presenceDot: $('presenceDot'),
   presenceText: $('presenceText'),
   stremioStatusBtn: $('stremioStatusBtn'),
@@ -62,6 +63,7 @@ const els = {
   playerShell: $('playerShell'),
   videoEl: $('videoEl'),
   ytPlayerContainer: $('ytPlayerContainer'),
+  dropStageHint: $('dropStageHint'),
   reactionLayer: $('reactionLayer'),
   subtitleOverlay: $('subtitleOverlay'),
   prankAdOverlay: $('prankAdOverlay'),
@@ -97,6 +99,7 @@ const els = {
   streamStats: $('streamStats'),
   statSpeed: $('statSpeed'),
   statPeers: $('statPeers'),
+  syncDriftPill: $('syncDriftPill'),
   dockAvatars: $('dockAvatars'),
   hostPrankAdBtn: $('hostPrankAdBtn'),
   remoteControlBtn: $('remoteControlBtn'),
@@ -104,6 +107,12 @@ const els = {
 
   sidebar: $('sidebar'),
   chatTab: $('chatTab'),
+  queueTab: $('queueTab'),
+  queueCount: $('queueCount'),
+  queueList: $('queueList'),
+  playNextQueueBtn: $('playNextQueueBtn'),
+  queueQuickForm: $('queueQuickForm'),
+  queueQuickInput: $('queueQuickInput'),
   memberCount: $('memberCount'),
   clearChatBtn: $('clearChatBtn'),
   chatDropHint: $('chatDropHint'),
@@ -163,6 +172,7 @@ const els = {
   directUrlInput: $('directUrlInput'),
   directFileIdxInput: $('directFileIdxInput'),
   playDirectBtn: $('playDirectBtn'),
+  queueDirectBtn: $('queueDirectBtn'),
 
   subtitleModal: $('subtitleModal'),
   subOffsetValue: $('subOffsetValue'),
@@ -188,6 +198,13 @@ const els = {
   configuredAddonsList: $('configuredAddonsList'),
 
   photoLightbox: $('photoLightbox'),
+  diagModal: $('diagModal'),
+  diagRoomRole: $('diagRoomRole'),
+  diagPing: $('diagPing'),
+  diagDrift: $('diagDrift'),
+  diagEngine: $('diagEngine'),
+  diagResyncBtn: $('diagResyncBtn'),
+  diagReconnectBtn: $('diagReconnectBtn'),
   lightboxCaption: $('lightboxCaption'),
   lightboxDownload: $('lightboxDownload'),
   closeLightboxBtn: $('closeLightboxBtn'),
@@ -221,6 +238,11 @@ const state = {
   viewingRemoteScreen: false,
   browserOpen: false,
   browserUrl: '',
+  loadSeq: 0,
+  lastTungAt: 0,
+  pausedForGuestBuffer: false,
+  localObjectUrl: '',
+  lastDriftMs: 0,
 };
 
 // ---- UTILITIES ----
@@ -233,7 +255,21 @@ function toast(msg, kind = '') {
 }
 
 function escapeText(s) {
-  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeMediaSrc(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(s)) return s;
+  if (/^https?:\/\/[^\s"'<>]+$/i.test(s)) return s;
+  if (/^\/local-api\/uploads\/[a-z0-9._-]+$/i.test(s)) return resolveLocalMediaUrl(s);
+  return '';
 }
 
 function formatTime(sec) {
@@ -294,11 +330,18 @@ function getCurrentRoomKey() { return sync.roomCode ? sync.roomCode.toLowerCase(
 function renderAvatarInto(el, profileOrMember) {
   const name = profileOrMember?.name || profileOrMember?.author || '?';
   const initial = name.trim()[0]?.toUpperCase() || '?';
-  const color = profileOrMember?.color || '#d92027';
-  const imgSrc = profileOrMember?.avatarDataUrl || resolveLocalMediaUrl(profileOrMember?.avatarUrl);
+  const color = /^#[0-9a-f]{3,8}$/i.test(profileOrMember?.color || '') ? profileOrMember.color : '#d92027';
+  const imgSrc = safeMediaSrc(profileOrMember?.avatarDataUrl) || safeMediaSrc(resolveLocalMediaUrl(profileOrMember?.avatarUrl));
   el.style.background = color;
-  if (imgSrc) el.innerHTML = `<img src="${escapeText(imgSrc)}" alt="" />`;
-  else el.textContent = initial;
+  el.textContent = '';
+  if (imgSrc) {
+    const img = document.createElement('img');
+    img.src = imgSrc;
+    img.alt = '';
+    el.appendChild(img);
+  } else {
+    el.textContent = initial;
+  }
 }
 
 function openPhotoLightbox(src, caption = '') {
@@ -343,7 +386,7 @@ function renderChatMessageEl(msg) {
     body.appendChild(txt);
   }
 
-  const photoSrc = msg.imageDataUrl || resolveLocalMediaUrl(msg.imageUrl);
+  const photoSrc = safeMediaSrc(msg.imageDataUrl) || safeMediaSrc(resolveLocalMediaUrl(msg.imageUrl));
   if (photoSrc) {
     const img = document.createElement('img');
     img.className = 'chat-photo';
@@ -413,6 +456,9 @@ function spawnReaction(emoji, senderId = null) {
 }
 
 function spawnTungRain({ text, author, color }) {
+  const now = Date.now();
+  if (now - state.lastTungAt < 1500) return; // Rate-limit against peer DOM spam
+  state.lastTungAt = now;
   const phrase = String(text || 'TUNG TUNG TUNG SAHUR 🪵').trim();
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
@@ -650,30 +696,130 @@ function updateRemoteUI() {
   }
 }
 
+function stopStatsPolling() {
+  if (state.statsTimer) { clearInterval(state.statsTimer); state.statsTimer = null; }
+  els.streamStats.classList.add('hidden');
+}
+
+function renderQueueList(queue = []) {
+  els.queueCount.textContent = String(queue.length);
+  if (!queue.length) {
+    els.queueList.innerHTML = '<div class="muted-note">Sıra boş. Film kaynaklarından veya aşağıdan link ekleyebilirsin.</div>';
+    return;
+  }
+  els.queueList.innerHTML = '';
+  queue.forEach((item, idx) => {
+    const row = document.createElement('div');
+    row.className = 'queue-item';
+    const left = document.createElement('div');
+    left.className = 'queue-item-left';
+    const titleEl = document.createElement('div');
+    titleEl.className = 'queue-item-title';
+    titleEl.textContent = `${idx + 1}. ${item.media?.title || 'Yayın'}`;
+    const metaEl = document.createElement('div');
+    metaEl.className = 'queue-item-meta';
+    metaEl.textContent = `${item.addedBy || 'Misafir'}${item.media?.subtitle ? ' · ' + item.media.subtitle : ''}`;
+    left.appendChild(titleEl);
+    left.appendChild(metaEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'queue-item-actions';
+    const playBtn = document.createElement('button');
+    playBtn.className = 'btn-inline accent';
+    playBtn.textContent = 'Aç';
+    playBtn.addEventListener('click', async () => {
+      const ok = await sync.ensureRemoteAsync();
+      if (!ok) return;
+      sync.removeFromQueue(item.qId);
+      loadMediaLocally(item.media, true);
+    });
+    const delBtn = document.createElement('button');
+    delBtn.className = 'btn-inline danger';
+    delBtn.textContent = 'Sil';
+    delBtn.addEventListener('click', () => sync.removeFromQueue(item.qId));
+    actions.appendChild(playBtn);
+    actions.appendChild(delBtn);
+
+    row.appendChild(left);
+    row.appendChild(actions);
+    els.queueList.appendChild(row);
+  });
+}
+
+function updateDiagModal() {
+  if (!els.diagModal || els.diagModal.classList.contains('hidden')) return;
+  els.diagRoomRole.textContent = sync.role === 'host' ? 'Host' : sync.role === 'guest' ? 'Bağlı' : 'Bağlanıyor';
+  els.diagPing.textContent = sync.role === 'guest' ? `${sync.rttMs} ms` : '0 ms (Host)';
+  const sec = (Math.abs(state.lastDriftMs) / 1000).toFixed(2);
+  els.diagDrift.textContent = sync.role === 'solo' ? '-' : `±${sec} sn`;
+  els.diagEngine.textContent = state.localEngineOnline ? `Stremio ${state.localEngineVersion}` : 'Kapalı';
+}
+
+function updateDriftPill(driftMs) {
+  state.lastDriftMs = Number(driftMs) || 0;
+  sync.reportLocalDrift(state.lastDriftMs);
+  if (sync.role === 'solo' || !state.currentMedia) {
+    els.syncDriftPill.classList.add('hidden');
+    return;
+  }
+  const absSec = Math.abs(state.lastDriftMs) / 1000;
+  els.syncDriftPill.classList.remove('hidden');
+  els.syncDriftPill.textContent = `±${absSec.toFixed(1)}s${sync.role === 'guest' && sync.rttMs ? ' · ' + sync.rttMs + 'ms' : ''}`;
+  els.syncDriftPill.className = `sync-drift-pill ${absSec < 0.5 ? 'good' : 'warn'}`;
+  updateDiagModal();
+}
+
+function setStageEmpty(isEmpty) {
+  els.emptyStage.classList.toggle('hidden', !isEmpty);
+  els.playerShell.classList.toggle('is-empty', !!isEmpty);
+}
+
+async function openLocalVideoFile(file) {
+  if (!file) return;
+  if (state.browserOpen) closeBuiltInBrowser(false);
+  if (state.isSharingScreen) toggleScreenShare();
+  stopStatsPolling();
+  if (state.localObjectUrl) {
+    try { URL.revokeObjectURL(state.localObjectUrl); } catch {}
+  }
+  state.localObjectUrl = URL.createObjectURL(file);
+  const media = {
+    title: file.name,
+    subtitle: 'Yerel dosya',
+    isLocalFile: true,
+    loadId: `local_${Date.now()}`,
+  };
+  state.currentMedia = media;
+  state.currentLoadId = media.loadId;
+  setStageEmpty(false);
+  els.npTitle.textContent = file.name;
+  els.npMeta.textContent = 'Yerel dosya (orijinal kalite)';
+  els.npPoster.classList.add('hidden');
+  await player.loadPlayback({ isYouTube: false, isHls: false, isLocalFile: true, playUrl: state.localObjectUrl, directUrl: state.localObjectUrl }, media, null);
+  toast('Yerel dosya açıldı. Arkadaşında da aynı dosya varsa oynat/duraklat senkron çalışır.', 'ok');
+}
+
 // ---- BUILT-IN ISOLATED GOOGLE / WEB BROWSER (INSIDE MANIFLIX.EXE) ----
-function openBuiltInBrowser(url = 'https://www.google.com/', broadcast = true) {
+async function openBuiltInBrowser(url = 'https://www.google.com/', broadcast = true) {
   if (!hasNativeBrowser()) {
     toast('İzole Google tarayıcı ManiFlix uygulamasında çalışır; ekran paylaşımı açılıyor...');
     toggleScreenShare();
     return;
   }
   if (broadcast && !sync.hasRemote()) {
-    if (!sync.remoteLocked && sync.role === 'guest') {
-      sync.takeRemote();
-    } else {
-      const holder = sync.getControllerMember();
-      toast(holder ? `Kumanda ${holder.name} kullanıcısında (kilitli).` : 'Kumanda kilitli.', 'err');
-      return;
-    }
+    const ok = await sync.ensureRemoteAsync();
+    if (!ok) return;
   }
   if (state.isSharingScreen) toggleScreenShare();
+  stopStatsPolling();
   state.viewingRemoteScreen = false;
   state.currentMedia = null;
+  state.currentLoadId = null;
+  els.syncDriftPill.classList.add('hidden');
   player.destroyHls();
   player.destroyYouTube();
   els.videoEl.srcObject = null;
-  els.emptyStage.classList.add('hidden');
-  els.streamStats.classList.add('hidden');
+  setStageEmpty(false);
   els.npPoster.classList.add('hidden');
 
   state.browserOpen = true;
@@ -704,7 +850,7 @@ function closeBuiltInBrowser(broadcast = true) {
   if (!state.currentMedia && !state.isSharingScreen && !state.viewingRemoteScreen) {
     els.npTitle.textContent = 'ManiFlix';
     els.npMeta.textContent = '';
-    els.emptyStage.classList.remove('hidden');
+    setStageEmpty(true);
   }
   if (broadcast && sync.hasRemote()) {
     sync.broadcastBrowserClose();
@@ -723,12 +869,14 @@ function setupNativeBrowserBridge() {
     if (msg.type === 'browser_navigated' && msg.url) {
       state.browserUrl = msg.url;
       els.npMeta.textContent = msg.url.replace(/^https?:\/\//i, '').slice(0, 64);
-      if (!sync.hasRemote() && !sync.remoteLocked && sync.role === 'guest') {
-        sync.takeRemote();
-      }
+      // Only relay URL if we ALREADY hold Kumanda (prevents guest redirects from stealing Kumanda!)
       if (sync.hasRemote()) {
         sync.broadcastBrowserUrl(msg.url);
       }
+    } else if (msg.type === 'browser_open_requested' && msg.url) {
+      openBuiltInBrowser(msg.url, true);
+    } else if (msg.type === 'browser_resync_bounds') {
+      setTimeout(sendBrowserBounds, 60);
     } else if (msg.type === 'browser_closed') {
       closeBuiltInBrowser(true);
     } else if (msg.type === 'browser_video_event') {
@@ -757,20 +905,27 @@ async function toggleScreenShare() {
     els.videoEl.muted = false;
     els.npTitle.textContent = 'ManiFlix';
     els.npMeta.textContent = '';
-    els.emptyStage.classList.remove('hidden');
+    setStageEmpty(true);
     toast('Ekran paylaşımı durduruldu.');
     return;
+  }
+  if (!state.isSharingScreen && !sync.hasRemote()) {
+    const ok = await sync.ensureRemoteAsync();
+    if (!ok) return;
   }
   try {
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
       audio: true,
     });
+    stopStatsPolling();
     state.isSharingScreen = true;
     state.currentMedia = null;
+    state.currentLoadId = null;
+    els.syncDriftPill.classList.add('hidden');
     player.destroyHls();
     player.destroyYouTube();
-    els.emptyStage.classList.add('hidden');
+    setStageEmpty(false);
     els.videoEl.classList.remove('hidden');
     els.videoEl.srcObject = stream;
     els.videoEl.muted = true; // avoid self echo
@@ -796,6 +951,8 @@ const player = new CinemaPlayer(els.videoEl, els.ytPlayerContainer, els.subtitle
     if (!state.isSeekingSlider && dur > 0) {
       els.seekSlider.max = dur;
       els.seekSlider.value = cur;
+      const pct = Math.max(0, Math.min(100, (cur / dur) * 100));
+      els.seekSlider.style.setProperty('--seek-pct', `${pct.toFixed(2)}%`);
     }
     if (player.activeEngine === 'video' && els.videoEl.buffered.length > 0 && dur > 0) {
       const end = els.videoEl.buffered.end(els.videoEl.buffered.length - 1);
@@ -815,6 +972,16 @@ const player = new CinemaPlayer(els.videoEl, els.ytPlayerContainer, els.subtitle
       return;
     }
     sync.broadcastPlaybackState({ ...pState, action });
+  },
+  onSyncDrift: (driftMs) => updateDriftPill(driftMs),
+  onMediaEnded: () => {
+    if (sync.hasRemote() && sync.queue.length > 0) {
+      const nextMedia = sync.shiftQueueNext();
+      if (nextMedia) {
+        toast(`Sıradaki açılıyor: ${nextMedia.title}`, 'ok');
+        loadMediaLocally(nextMedia, true);
+      }
+    }
   },
   onBufferingChange: (isBuff, label) => {
     setBanner(isBuff, label || 'Yükleniyor...');
@@ -877,6 +1044,15 @@ const sync = new RoomSync({
     renderMembers(members);
     updateRemoteUI();
     updatePresenceUI();
+    updateDiagModal();
+  },
+  onQueueChange: (queue) => renderQueueList(queue),
+  onTelemetryUpdate: () => updateDiagModal(),
+  onConnectionState: (st) => {
+    if (st === 'reconnecting') {
+      els.presenceDot.className = 'dot checking';
+      els.presenceText.textContent = 'Yeniden bağlanıyor...';
+    }
   },
   onRemoteChange: ({ remoteLocked, autoPauseBuffer }) => {
     els.remoteLockToggle.checked = !!remoteLocked;
@@ -914,7 +1090,7 @@ const sync = new RoomSync({
     state.currentMedia = null;
     player.destroyHls();
     player.destroyYouTube();
-    els.emptyStage.classList.add('hidden');
+    setStageEmpty(false);
     els.videoEl.classList.remove('hidden');
     els.videoEl.srcObject = remoteStream;
     els.videoEl.muted = false;
@@ -928,7 +1104,7 @@ const sync = new RoomSync({
     els.videoEl.srcObject = null;
     els.npTitle.textContent = 'ManiFlix';
     els.npMeta.textContent = '';
-    els.emptyStage.classList.remove('hidden');
+    setStageEmpty(true);
   },
   getHostSnapshot: () => ({
     hasMedia: !!state.currentMedia,
@@ -942,12 +1118,26 @@ const sync = new RoomSync({
     if (media.loadId && media.loadId === state.currentLoadId) return;
     await loadMediaLocally(media, false, snapshot || null);
   },
-  onRemotePlaybackState: (msg, oneWayMs) => {
+  onRemotePlaybackState: (msg, oneWayMs, clockOffsetMs = 0) => {
     if (state.isSharingScreen || state.viewingRemoteScreen) return;
-    player.applyRemoteState(msg, oneWayMs, msg.action === 'seek');
+    player.applyRemoteState(msg, oneWayMs, clockOffsetMs, msg.action === 'seek');
   },
   onRemoteSubtitle: async (sub) => applySubtitleLocally(sub, false),
-  onGuestBuffering: () => {},
+  onGuestBuffering: (members) => {
+    if (sync.role !== 'host' || !sync.autoPauseBuffer || !state.currentMedia) return;
+    const bufferingList = (members || []).filter((m) => m.id !== sync.selfId && m.buffering);
+    if (bufferingList.length > 0 && !player.isPaused()) {
+      state.pausedForGuestBuffer = true;
+      player.pauseLocally();
+      setBanner(true, `${bufferingList[0].name} yükleniyor...`);
+      if (sync.hasRemote()) sync.broadcastPlaybackState({ ...player.getState(), isPlaying: false, action: 'pause' });
+    } else if (bufferingList.length === 0 && state.pausedForGuestBuffer) {
+      state.pausedForGuestBuffer = false;
+      setBanner(false);
+      player.playLocally();
+      if (sync.hasRemote()) sync.broadcastPlaybackState({ ...player.getState(), isPlaying: true, action: 'play' });
+    }
+  },
 });
 
 function renderMembers(members) {
@@ -997,7 +1187,7 @@ function renderMembers(members) {
     } else {
       const badge = document.createElement('span');
       badge.className = `member-state${m.buffering ? ' buffering' : ''}`;
-      badge.textContent = m.buffering ? 'Yükleniyor' : isController ? 'Kumanda' : 'Eşit';
+      badge.textContent = m.buffering ? 'Yükleniyor' : isController ? 'Kumanda' : 'Hazır';
       rightBox.appendChild(badge);
     }
     item.appendChild(left);
@@ -1043,9 +1233,14 @@ function renderMembers(members) {
 
 // ---- MEDIA LOADING (YOUTUBE + STREMIO + DIRECT) ----
 async function loadMediaLocally(media, broadcastToRoom = true, startState = null) {
+  const seq = ++state.loadSeq;
   if (state.browserOpen) closeBuiltInBrowser(false);
   if (state.isSharingScreen) toggleScreenShare();
+  stopStatsPolling();
   state.viewingRemoteScreen = false;
+  state.pausedForGuestBuffer = false;
+  state.currentSubtitle = null;
+  els.seekBuffer.style.width = '0%';
   els.videoEl.srcObject = null;
   els.videoEl.muted = false;
 
@@ -1054,15 +1249,12 @@ async function loadMediaLocally(media, broadcastToRoom = true, startState = null
   const needsEngine = !isYT && (!!media.infoHash || (media.url && els.modeSelect.value === 'hls' && !/\.m3u8(\?|$)/i.test(media.url)));
 
   if (needsEngine && !state.localEngineOnline && !(sync.role === 'guest' && sync.hostTunnelUrl)) {
-    toast('Yerel Stremio motoru çalışmıyor. YouTube linki veya Ekran paylaşımını kullanabilirsin.', 'err');
+    toast('Yerel Stremio motoru çalışmıyor. YouTube, Google veya Ekran paylaşımını kullanabilirsin.', 'err');
     return;
   }
 
   const withId = media.loadId ? media : { ...media, loadId: `ld_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` };
-  state.currentMedia = withId;
-  state.currentLoadId = withId.loadId;
-
-  els.emptyStage.classList.add('hidden');
+  setStageEmpty(false);
   els.npTitle.textContent = withId.title || 'Yayın';
   els.npMeta.textContent = isYT ? 'YouTube' : (withId.subtitle || '');
   if (withId.poster) {
@@ -1077,16 +1269,21 @@ async function loadMediaLocally(media, broadcastToRoom = true, startState = null
   setBanner(true, isYT ? 'YouTube açılıyor...' : 'Yayın hazırlanıyor...');
   try {
     const playback = await prepareMediaPlayback(withId, els.modeSelect.value, engineBase);
+    if (seq !== state.loadSeq) return; // Stale async load cancelled!
+    state.currentMedia = withId;
+    state.currentLoadId = withId.loadId;
     state.currentPlayback = playback;
     if (playback.resolvedFileIdx !== undefined) withId.fileIdx = playback.resolvedFileIdx;
 
     await player.loadPlayback(playback, withId, startState);
+    if (seq !== state.loadSeq) return;
     startStatsPolling(playback.statsUrl);
 
     if (withId.imdbType && withId.videoId) {
       loadOpenSubtitlesFor(withId.imdbType, withId.videoId, broadcastToRoom);
     }
   } catch (err) {
+    if (seq !== state.loadSeq) return;
     setBanner(false);
     toast(err?.message || 'Yayın başlatılamadı.', 'err');
   }
@@ -1291,23 +1488,39 @@ async function loadStreamsUI(type, videoId, displayTitle) {
               <div class="stream-desc">${escapeText(lines.slice(1).join(' · ') || rawName)}</div>
             </div>
           </div>
-          <span class="stream-addon-tag">${escapeText(s.addonName || '')}</span>
+          <div class="inline-actions">
+            <button type="button" class="btn-inline stream-queue-btn" data-qidx="${idx}" title="Sıraya ekle">+ Sıra</button>
+            <span class="stream-addon-tag">${escapeText(s.addonName || '')}</span>
+          </div>
         </div>
       `;
     })
     .join('');
 
+  els.streamList.querySelectorAll('.stream-queue-btn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const s = streams[Number(btn.dataset.qidx)];
+      if (!s) return;
+      sync.addToQueue({
+        title: displayTitle,
+        subtitle: (s.name || s.addonName || '').replace(/\n/g, ' '),
+        poster: state.detailMeta?.poster || '',
+        imdbType: type,
+        videoId,
+        infoHash: s.infoHash || null,
+        fileIdx: s.fileIdx !== undefined ? s.fileIdx : null,
+        sources: s.sources || [],
+        url: s.url || null,
+      });
+      toast(`Sıraya eklendi: ${displayTitle}`, 'ok');
+    });
+  });
+
   els.streamList.querySelectorAll('.stream-item').forEach((item) => {
-    item.addEventListener('click', () => {
-      if (!sync.hasRemote()) {
-        if (!sync.remoteLocked && sync.role === 'guest') {
-          sync.takeRemote();
-        } else {
-          const holder = sync.getControllerMember();
-          toast(holder ? `Kumanda ${holder.name} kullanıcısında (kilitli).` : 'Kumanda kilitli.', 'err');
-          return;
-        }
-      }
+    item.addEventListener('click', async () => {
+      const ok = await sync.ensureRemoteAsync();
+      if (!ok) return;
       const s = streams[Number(item.dataset.sidx)];
       if (!s) return;
       const media = {
@@ -1368,6 +1581,41 @@ function bindEvents() {
     });
   });
 
+  els.presencePill.addEventListener('click', () => {
+    openModal('diagModal');
+    updateDiagModal();
+  });
+  els.diagResyncBtn.addEventListener('click', () => {
+    sync.requestFullSync();
+    toast('Eşitleme istendi.');
+  });
+  els.diagReconnectBtn.addEventListener('click', () => {
+    sync.joinOrHostMainRoom(sync.targetRoomCode);
+    closeModal('diagModal');
+    toast('Yeniden bağlanıyor...');
+  });
+
+  // Drag-and-drop local video (.mp4/.mkv/.webm) or subtitle (.srt/.vtt) directly onto player stage!
+  els.playerShell.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    els.dropStageHint.classList.remove('hidden');
+  });
+  els.playerShell.addEventListener('dragleave', (e) => {
+    if (!els.playerShell.contains(e.relatedTarget)) els.dropStageHint.classList.add('hidden');
+  });
+  els.playerShell.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    els.dropStageHint.classList.add('hidden');
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    if (/\.(srt|vtt)$/i.test(file.name)) {
+      await applySubtitleLocally({ kind: 'text', text: await file.text(), label: file.name }, false);
+      toast(`Altyazı yüklendi: ${file.name}`, 'ok');
+    } else if (/\.(mp4|mkv|webm|mov|m4v)$/i.test(file.name) || file.type?.startsWith('video/')) {
+      openLocalVideoFile(file);
+    }
+  });
+
   els.openBrowserBtn.addEventListener('click', () => {
     if (state.browserOpen) closeBuiltInBrowser(true);
     else openBuiltInBrowser('https://www.google.com/', true);
@@ -1417,15 +1665,19 @@ function bindEvents() {
   els.saveProfileBtn.addEventListener('click', async () => {
     const name = els.profileNameInput.value.trim();
     if (!name) return toast('Lütfen bir ad yaz.', 'err');
+    const editingId = els.editingProfileId.value || undefined;
+    const isCleared = !state.draftAvatarDataUrl;
+    const isNew = !editingId;
     try {
       const res = await saveProfile({
-        id: els.editingProfileId.value || undefined,
+        id: editingId,
         name,
         bio: els.profileBioInput.value.trim(),
         color: state.draftColor,
+        clearAvatar: isCleared,
         avatarDataUrl: state.draftAvatarDataUrl.startsWith('data:image/') ? state.draftAvatarDataUrl : '',
-        existingAvatarDataUrl: state.draftAvatarDataUrl,
-        avatarUrl: state.activeProfile?.avatarUrl || '',
+        existingAvatarDataUrl: isCleared ? '' : state.draftAvatarDataUrl,
+        avatarUrl: (isCleared || isNew) ? '' : (state.activeProfile?.avatarUrl || ''),
       });
       state.profilesStore = res.store;
       applyActiveProfile(res.profile);
@@ -1437,13 +1689,34 @@ function bindEvents() {
     }
   });
 
-  // Sidebar & Chat
+  // Sidebar & Queue & Chat
   document.querySelectorAll('.stab').forEach((tab) => {
     tab.addEventListener('click', () => {
       document.querySelectorAll('.stab').forEach((t) => t.classList.toggle('active', t === tab));
       els.chatTab.classList.toggle('active', tab.dataset.tab === 'chat');
+      els.queueTab.classList.toggle('active', tab.dataset.tab === 'queue');
       $('membersTab').classList.toggle('active', tab.dataset.tab === 'members');
     });
+  });
+  els.playNextQueueBtn.addEventListener('click', async () => {
+    if (!sync.queue.length) return toast('Sırada video yok.');
+    const ok = await sync.ensureRemoteAsync();
+    if (!ok) return;
+    const nextMedia = sync.shiftQueueNext();
+    if (nextMedia) loadMediaLocally(nextMedia, true);
+  });
+  els.queueQuickForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const raw = els.queueQuickInput.value.trim();
+    if (!raw) return;
+    try {
+      const media = parseDirectInput(raw, '', '');
+      sync.addToQueue(media);
+      els.queueQuickInput.value = '';
+      toast(`Sıraya eklendi: ${media.title}`, 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
   });
   els.clearChatBtn.addEventListener('click', async () => {
     await clearChatHistory(getCurrentRoomKey());
@@ -1510,16 +1783,31 @@ function bindEvents() {
     btn.addEventListener('click', () => sync.sendReaction(btn.dataset.emoji));
   });
 
-  // Player controls
-  els.playPauseBtn.addEventListener('click', () => player.togglePlay());
+  // Player controls (guard against non-controller toggling!)
+  const guardedPlayToggle = () => {
+    if (state.isSharingScreen || state.viewingRemoteScreen) return;
+    if (!sync.canControlPlayback()) {
+      const holder = sync.getControllerMember();
+      toast(holder ? `Kumanda ${holder.name} kullanıcısında.` : 'Kumanda sende değil.', 'err');
+      return;
+    }
+    player.togglePlay();
+  };
+  els.playPauseBtn.addEventListener('click', guardedPlayToggle);
   els.videoEl.addEventListener('click', () => {
     if (state.viewingRemoteScreen) { els.videoEl.play().catch(() => {}); setBanner(false); return; }
-    if (!state.isSharingScreen) player.togglePlay();
+    guardedPlayToggle();
   });
-  els.rewindBtn.addEventListener('click', () => player.seekBy(-10));
-  els.forwardBtn.addEventListener('click', () => player.seekBy(10));
-  els.forceSyncBtn.addEventListener('click', () => { sync.requestFullSync(); toast('Eşitlendi.', 'ok'); });
-  els.seekSlider.addEventListener('input', () => { state.isSeekingSlider = true; els.currentTimeLabel.textContent = formatTime(Number(els.seekSlider.value)); });
+  els.rewindBtn.addEventListener('click', () => { if (sync.canControlPlayback()) player.seekBy(-10); });
+  els.forwardBtn.addEventListener('click', () => { if (sync.canControlPlayback()) player.seekBy(10); });
+  els.forceSyncBtn.addEventListener('click', () => { sync.requestFullSync(); toast('Eşitleme istendi.'); });
+  els.seekSlider.addEventListener('input', () => {
+    state.isSeekingSlider = true;
+    const val = Number(els.seekSlider.value);
+    const max = Number(els.seekSlider.max) || 100;
+    els.seekSlider.style.setProperty('--seek-pct', `${Math.max(0, Math.min(100, (val / max) * 100)).toFixed(2)}%`);
+    els.currentTimeLabel.textContent = formatTime(val);
+  });
   els.seekSlider.addEventListener('change', () => { state.isSeekingSlider = false; player.seekTo(Number(els.seekSlider.value)); });
   els.volumeSlider.addEventListener('input', () => player.setVolume(els.volumeSlider.value));
   els.muteBtn.addEventListener('click', () => player.toggleMute());
@@ -1543,11 +1831,18 @@ function bindEvents() {
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { els.photoLightbox.classList.add('hidden'); syncNativeBrowserOverlayVisibility(); return; }
+    if (e.key === 'Escape') {
+      els.photoLightbox.classList.add('hidden');
+      document.querySelectorAll('.modal-backdrop').forEach((m) => {
+        if (m.id !== 'firstNameModal') m.classList.add('hidden');
+      });
+      syncNativeBrowserOverlayVisibility();
+      return;
+    }
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
-    if (e.code === 'Space') { e.preventDefault(); player.togglePlay(); }
-    else if (e.code === 'ArrowLeft') { e.preventDefault(); player.seekBy(-10); }
-    else if (e.code === 'ArrowRight') { e.preventDefault(); player.seekBy(10); }
+    if (e.code === 'Space') { e.preventDefault(); guardedPlayToggle(); }
+    else if (e.code === 'ArrowLeft') { e.preventDefault(); if (sync.canControlPlayback()) player.seekBy(-10); }
+    else if (e.code === 'ArrowRight') { e.preventDefault(); if (sync.canControlPlayback()) player.seekBy(10); }
     else if (e.key === 'f' || e.key === 'F') els.fullscreenBtn.click();
     else if (e.key === 'c' || e.key === 'C') els.toggleSidebarBtn.click();
     else if (e.key === 'm' || e.key === 'M') els.muteBtn.click();
@@ -1560,15 +1855,23 @@ function bindEvents() {
   els.searchTypeSelect.addEventListener('change', () => loadCatalogGrid(els.searchTypeSelect.value, els.catalogSearchInput.value));
   els.backToGridBtn.addEventListener('click', () => { els.catalogDetailView.classList.add('hidden'); els.catalogGridView.classList.remove('hidden'); });
   els.refreshStreamsBtn.addEventListener('click', () => { if (state.detailMeta && state.selectedVideoId) loadStreamsUI(state.detailMeta.type, state.selectedVideoId, state.detailMeta.name); });
-  els.playDirectBtn.addEventListener('click', () => {
-    if (!sync.hasRemote()) {
-      if (!sync.remoteLocked && sync.role === 'guest') sync.takeRemote();
-      else return toast('Kumanda kilitli.', 'err');
-    }
+  els.playDirectBtn.addEventListener('click', async () => {
+    const ok = await sync.ensureRemoteAsync();
+    if (!ok) return;
     try {
       const media = parseDirectInput(els.directUrlInput.value, els.directTitleInput.value, els.directFileIdxInput.value);
       closeModal('catalogModal');
       loadMediaLocally(media, true);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  els.queueDirectBtn.addEventListener('click', () => {
+    try {
+      const media = parseDirectInput(els.directUrlInput.value, els.directTitleInput.value, els.directFileIdxInput.value);
+      sync.addToQueue(media);
+      els.directUrlInput.value = '';
+      toast(`Sıraya eklendi: ${media.title}`, 'ok');
     } catch (err) {
       toast(err.message, 'err');
     }

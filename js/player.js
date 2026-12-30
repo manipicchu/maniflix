@@ -1,4 +1,6 @@
-// ManiFlix Cinema Player: hls.js + Automatic Direct Fallback + YouTube Sync Player + Custom VTT/SRT Subtitles
+// ManiFlix Cinema Player: hls.js + Automatic Direct Fallback + YouTube Sync Player + Local File + Subtitles
+// Fixed: NTP clock-skew compensation, nominalPlaybackRate separation (never leaks 1.04x drift rate!),
+// monotonic loadSeq guard against orphan YouTube players, clean subtitle reset, and onMediaEnded for Watch Queue.
 
 let ytApiPromise = null;
 function loadYouTubeIframeApi() {
@@ -29,9 +31,13 @@ export class CinemaPlayer {
     this.activeEngine = 'video'; // 'video' | 'youtube'
     this.currentMedia = null;
     this.currentPlayback = null;
+    this.nominalRate = 1; // User's true chosen speed (never polluted by 0.97x-1.03x drift catch-up!)
     this.isApplyingRemote = false;
     this.remoteGuardTimer = null;
     this.triedDirectFallback = false;
+    this.mediaErrorRecoveries = 0;
+    this.loadSeq = 0;
+    this.lastDriftMs = 0;
 
     this.subCues = [];
     this.subOffsetMs = 0;
@@ -60,7 +66,13 @@ export class CinemaPlayer {
     this.video.addEventListener('seeked', () => {
       if (this.activeEngine !== 'video') return;
       this._renderSubtitleCue();
-      if (!this.isApplyingRemote) this.cb.onUserAction?.('seek', this.getState());
+      if (this.isApplyingRemote) return;
+      this.cb.onUserAction?.('seek', this.getState());
+    });
+    this.video.addEventListener('ended', () => {
+      if (this.activeEngine === 'video' && !this.isApplyingRemote) {
+        this.cb.onMediaEnded?.();
+      }
     });
     this.video.addEventListener('waiting', () => {
       if (this.activeEngine === 'video') this.cb.onBufferingChange?.(true, 'Yükleniyor...');
@@ -73,6 +85,7 @@ export class CinemaPlayer {
     });
     this.video.addEventListener('error', () => {
       if (this.activeEngine !== 'video') return;
+      if (!this.video.getAttribute('src') && !this.hls) return;
       this.cb.onError?.('Video oynatılamadı. Başka bir kaynak veya Direkt mod dene.');
     });
   }
@@ -90,13 +103,13 @@ export class CinemaPlayer {
       return {
         isPlaying: st === 1 || st === 3,
         currentTime: Number(this.ytPlayer.getCurrentTime() || 0),
-        playbackRate: Number(this.ytPlayer.getPlaybackRate?.() || 1),
+        playbackRate: this.nominalRate,
       };
     }
     return {
       isPlaying: !this.video.paused && !this.video.ended,
       currentTime: Number.isFinite(this.video.currentTime) ? this.video.currentTime : 0,
-      playbackRate: this.video.playbackRate || 1,
+      playbackRate: this.nominalRate,
     };
   }
 
@@ -112,11 +125,15 @@ export class CinemaPlayer {
   }
 
   async loadPlayback(playbackInfo, media, startState = null) {
+    const seq = ++this.loadSeq;
     this.destroyHls();
     this.destroyYouTube();
+    this.clearSubtitles();
     this.currentPlayback = playbackInfo;
     this.currentMedia = media;
     this.triedDirectFallback = false;
+    this.mediaErrorRecoveries = 0;
+    this.nominalRate = startState?.playbackRate || 1;
     this.cb.onAudioTracks?.([]);
 
     // ---- YOUTUBE ENGINE ----
@@ -129,6 +146,8 @@ export class CinemaPlayer {
       this.cb.onBufferingChange?.(true, 'YouTube açılıyor...');
 
       const YT = await loadYouTubeIframeApi();
+      if (seq !== this.loadSeq) return; // Guard against orphan YouTube player!
+
       const mount = document.createElement('div');
       mount.id = 'ytMountInner';
       this.ytContainer.innerHTML = '';
@@ -141,8 +160,9 @@ export class CinemaPlayer {
         playerVars: { autoplay: 1, controls: 0, rel: 0, modestbranding: 1, playsinline: 1 },
         events: {
           onReady: () => {
+            if (seq !== this.loadSeq) { this.destroyYouTube(); return; }
             this.cb.onBufferingChange?.(false);
-            if (startState) this.applyRemoteState(startState, 0, true);
+            if (startState) this.applyRemoteState(startState, 0, 0, true);
             else this._guardRemote(() => this.ytPlayer.playVideo());
 
             this.ytTimer = setInterval(() => {
@@ -151,14 +171,26 @@ export class CinemaPlayer {
             }, 300);
           },
           onStateChange: (ev) => {
+            if (seq !== this.loadSeq) return;
             const playing = ev.data === 1;
             const buffering = ev.data === 3;
             this.cb.onBufferingChange?.(buffering, 'Yükleniyor...');
-            if (ev.data === 1 || ev.data === 2) {
+            if (ev.data === 0) {
+              this.cb.onMediaEnded?.();
+            } else if (ev.data === 1 || ev.data === 2) {
               this.cb.onPlayStateChange?.(playing);
               if (!this.isApplyingRemote) {
                 this.cb.onUserAction?.(playing ? 'play' : 'pause', this.getState());
               }
+            }
+          },
+          onError: (ev) => {
+            if (seq !== this.loadSeq) return;
+            this.cb.onBufferingChange?.(false);
+            if (ev?.data === 101 || ev?.data === 150) {
+              this.cb.onError?.('Bu YouTube videosu gömülü oynatmaya kapalı. "Google" tarayıcıdan açabilirsin.');
+            } else {
+              this.cb.onError?.('YouTube videosu oynatılamadı.');
             }
           },
         },
@@ -166,10 +198,10 @@ export class CinemaPlayer {
       return;
     }
 
-    // ---- HTML5 VIDEO / STREMIO HLS ENGINE ----
+    // ---- HTML5 VIDEO / STREMIO HLS / LOCAL FILE ENGINE ----
     this.activeEngine = 'video';
     this.video.classList.remove('hidden');
-    this.cb.onBufferingChange?.(true, 'Yayın hazırlanıyor...');
+    this.cb.onBufferingChange?.(true, playbackInfo.isLocalFile ? 'Yerel dosya açılıyor...' : 'Yayın hazırlanıyor...');
 
     const url = playbackInfo.playUrl;
 
@@ -187,6 +219,7 @@ export class CinemaPlayer {
       this.hls = hls;
 
       hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        if (seq !== this.loadSeq) return;
         this._syncAudioTracks();
         this._applyInitialStart(startState);
       });
@@ -194,15 +227,20 @@ export class CinemaPlayer {
       hls.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, () => this._syncAudioTracks());
 
       hls.on(window.Hls.Events.ERROR, (_ev, data) => {
-        if (!data.fatal) return;
+        if (seq !== this.loadSeq || !data.fatal) return;
         if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && !this.triedDirectFallback && playbackInfo.directUrl) {
-          // Automatic fallback to direct stream if HLS transcode fails/times out
           this.triedDirectFallback = true;
           this.destroyHls();
           this.video.src = playbackInfo.directUrl;
           this.video.addEventListener('loadedmetadata', () => this._applyInitialStart(startState), { once: true });
-        } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+        } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && this.mediaErrorRecoveries < 2) {
+          this.mediaErrorRecoveries++;
           hls.recoverMediaError();
+        } else if (!this.triedDirectFallback && playbackInfo.directUrl) {
+          this.triedDirectFallback = true;
+          this.destroyHls();
+          this.video.src = playbackInfo.directUrl;
+          this.video.addEventListener('loadedmetadata', () => this._applyInitialStart(startState), { once: true });
         } else {
           this.cb.onError?.('Akış başlatılamadı. Başka bir kaynak seç veya Direkt modu dene.');
         }
@@ -212,10 +250,14 @@ export class CinemaPlayer {
       hls.attachMedia(this.video);
     } else if (playbackInfo.isHls && this.video.canPlayType('application/vnd.apple.mpegurl')) {
       this.video.src = url;
-      this.video.addEventListener('loadedmetadata', () => this._applyInitialStart(startState), { once: true });
+      this.video.addEventListener('loadedmetadata', () => {
+        if (seq === this.loadSeq) this._applyInitialStart(startState);
+      }, { once: true });
     } else {
       this.video.src = playbackInfo.directUrl || url;
-      this.video.addEventListener('loadedmetadata', () => this._applyInitialStart(startState), { once: true });
+      this.video.addEventListener('loadedmetadata', () => {
+        if (seq === this.loadSeq) this._applyInitialStart(startState);
+      }, { once: true });
     }
   }
 
@@ -235,22 +277,27 @@ export class CinemaPlayer {
 
   _applyInitialStart(startState) {
     this.cb.onBufferingChange?.(false);
-    if (startState) this.applyRemoteState(startState, 0, true);
+    if (startState) this.applyRemoteState(startState, 0, 0, true);
     else this._guardRemote(() => { this.video.play().catch(() => {}); });
   }
 
-  applyRemoteState(state, oneWayLatencyMs = 0, forceSeek = false) {
+  // NTP clock-offset compensated frame-accurate sync (smooth 0.97x-1.03x catch-up!)
+  applyRemoteState(state, oneWayLatencyMs = 0, clockOffsetMs = 0, forceSeek = false) {
     if (!state || typeof state.currentTime !== 'number') return;
 
+    const hostNowEstimate = Date.now() + (Number(clockOffsetMs) || 0);
     const elapsedSec = state.isPlaying && state.sentAt
-      ? Math.max(0, (Date.now() - state.sentAt + oneWayLatencyMs) / 1000)
+      ? Math.max(0, Math.min(10, (hostNowEstimate - state.sentAt + oneWayLatencyMs) / 1000))
       : 0;
-    const targetRate = state.playbackRate || 1;
+    const targetRate = Number(state.playbackRate) || 1;
+    this.nominalRate = targetRate;
     const targetTime = state.currentTime + elapsedSec * targetRate;
 
     if (this.activeEngine === 'youtube' && this.ytPlayer?.seekTo) {
       const cur = Number(this.ytPlayer.getCurrentTime?.() || 0);
       const drift = targetTime - cur;
+      this.lastDriftMs = Math.round(drift * 1000);
+      this.cb.onSyncDrift?.(this.lastDriftMs);
       this._guardRemote(() => {
         if (forceSeek || Math.abs(drift) > 1.1) this.ytPlayer.seekTo(targetTime, true);
         if (this.ytPlayer.setPlaybackRate) this.ytPlayer.setPlaybackRate(targetRate);
@@ -261,12 +308,18 @@ export class CinemaPlayer {
     }
 
     const drift = targetTime - (this.video.currentTime || 0);
+    this.lastDriftMs = Math.round(drift * 1000);
+    this.cb.onSyncDrift?.(this.lastDriftMs);
+
     this._guardRemote(() => {
-      if (forceSeek || Math.abs(drift) > 1.0) {
+      if (forceSeek || Math.abs(drift) > 1.2) {
         if (Number.isFinite(targetTime) && targetTime >= 0) this.video.currentTime = targetTime;
         this.video.playbackRate = targetRate;
-      } else if (state.isPlaying && Math.abs(drift) > 0.25) {
-        this.video.playbackRate = drift > 0 ? Math.min(1.06, targetRate + 0.04) : Math.max(0.94, targetRate - 0.04);
+      } else if (state.isPlaying && Math.abs(drift) > 0.22) {
+        // Imperceptible 0.97x - 1.03x micro catch-up (never alters nominalRate!)
+        this.video.playbackRate = drift > 0
+          ? Math.min(1.03 * targetRate, targetRate + 0.03)
+          : Math.max(0.97 * targetRate, targetRate - 0.03);
       } else {
         this.video.playbackRate = targetRate;
       }
@@ -276,14 +329,14 @@ export class CinemaPlayer {
       } else if (!state.isPlaying && !this.video.paused) {
         this.video.pause();
       }
-    });
+    }, forceSeek || Math.abs(drift) > 1.2 ? 1800 : 1000);
   }
 
-  _guardRemote(fn) {
+  _guardRemote(fn, durationMs = 1000) {
     this.isApplyingRemote = true;
     clearTimeout(this.remoteGuardTimer);
     try { fn(); } finally {
-      this.remoteGuardTimer = setTimeout(() => { this.isApplyingRemote = false; }, 950);
+      this.remoteGuardTimer = setTimeout(() => { this.isApplyingRemote = false; }, durationMs);
     }
   }
 
@@ -314,8 +367,8 @@ export class CinemaPlayer {
   seekTo(seconds) {
     if (!Number.isFinite(seconds)) return;
     if (this.activeEngine === 'youtube' && this.ytPlayer?.seekTo) {
-      this.ytPlayer.seekTo(Math.max(0, seconds), true);
-      if (!this.isApplyingRemote) this.cb.onUserAction?.('seek', { ...this.getState(), currentTime: seconds });
+      this._guardRemote(() => this.ytPlayer.seekTo(Math.max(0, seconds), true), 600);
+      this.cb.onUserAction?.('seek', { ...this.getState(), currentTime: seconds });
       return;
     }
     this.video.currentTime = Math.max(0, Math.min(this.video.duration || seconds, seconds));
@@ -347,6 +400,7 @@ export class CinemaPlayer {
 
   setRate(rate) {
     const r = Number(rate) || 1;
+    this.nominalRate = r;
     this.video.playbackRate = r;
     this.ytPlayer?.setPlaybackRate?.(r);
     if (!this.isApplyingRemote) this.cb.onUserAction?.('rate', this.getState());
@@ -354,7 +408,10 @@ export class CinemaPlayer {
 
   // ---- SUBTITLES ----
   async loadSubtitleFromVttUrl(vttUrl, meta = null) {
-    const res = await fetch(vttUrl);
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 8000);
+    const res = await fetch(vttUrl, { signal: ctrl.signal });
+    clearTimeout(t);
     if (!res.ok) throw new Error(`Altyazı yüklenemedi (HTTP ${res.status})`);
     const text = await res.text();
     this.loadSubtitleText(text, meta);
@@ -399,7 +456,7 @@ export class CinemaPlayer {
 }
 
 function escapeHtml(str) {
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 export function parseSubtitles(raw) {
