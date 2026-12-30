@@ -51,6 +51,7 @@ const els = {
   stremioStatusBtn: $('stremioStatusBtn'),
   engineDot: $('engineDot'),
   engineStatusText: $('engineStatusText'),
+  openBrowserBtn: $('openBrowserBtn'),
   shareScreenBtn: $('shareScreenBtn'),
   openCatalogBtn: $('openCatalogBtn'),
   openProfileBtn: $('openProfileBtn'),
@@ -66,6 +67,7 @@ const els = {
   prankAdOverlay: $('prankAdOverlay'),
   emptyStage: $('emptyStage'),
   emptyBrowseBtn: $('emptyBrowseBtn'),
+  emptyBrowserBtn: $('emptyBrowserBtn'),
   emptyPasteBtn: $('emptyPasteBtn'),
   emptyShareBtn: $('emptyShareBtn'),
   playerBanner: $('playerBanner'),
@@ -217,6 +219,8 @@ const state = {
   wasPlayingBeforeAd: false,
   isSharingScreen: false,
   viewingRemoteScreen: false,
+  browserOpen: false,
+  browserUrl: '',
 };
 
 // ---- UTILITIES ----
@@ -242,8 +246,49 @@ function formatTime(sec) {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-function openModal(id) { $(id)?.classList.remove('hidden'); }
-function closeModal(id) { $(id)?.classList.add('hidden'); }
+function hasNativeBrowser() {
+  return Boolean(window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function');
+}
+
+function postNative(obj) {
+  if (!hasNativeBrowser()) return;
+  try { window.chrome.webview.postMessage(JSON.stringify(obj)); } catch {}
+}
+
+function getStageBoundsPayload() {
+  const r = els.playerShell.getBoundingClientRect();
+  return {
+    x: r.left,
+    y: r.top,
+    w: r.width,
+    h: r.height,
+    vw: window.innerWidth,
+    vh: window.innerHeight,
+  };
+}
+
+function sendBrowserBounds() {
+  if (!state.browserOpen || !hasNativeBrowser()) return;
+  postNative({ type: 'browser_bounds', ...getStageBoundsPayload() });
+}
+
+function syncNativeBrowserOverlayVisibility() {
+  if (!state.browserOpen || !hasNativeBrowser()) return;
+  const anyOverlayOpen =
+    !els.photoLightbox.classList.contains('hidden') ||
+    !els.prankAdOverlay.classList.contains('hidden') ||
+    Array.from(document.querySelectorAll('.modal-backdrop')).some((m) => !m.classList.contains('hidden'));
+  postNative({ type: 'browser_set_visible', visible: !anyOverlayOpen });
+}
+
+function openModal(id) {
+  $(id)?.classList.remove('hidden');
+  syncNativeBrowserOverlayVisibility();
+}
+function closeModal(id) {
+  $(id)?.classList.add('hidden');
+  syncNativeBrowserOverlayVisibility();
+}
 function getCurrentRoomKey() { return sync.roomCode ? sync.roomCode.toLowerCase() : 'solo'; }
 
 function renderAvatarInto(el, profileOrMember) {
@@ -261,6 +306,7 @@ function openPhotoLightbox(src, caption = '') {
   els.lightboxCaption.textContent = caption;
   els.lightboxDownload.href = src;
   els.photoLightbox.classList.remove('hidden');
+  syncNativeBrowserOverlayVisibility();
 }
 
 // ---- CHAT & REACTIONS ----
@@ -605,12 +651,109 @@ function updateRemoteUI() {
   }
 }
 
+// ---- BUILT-IN ISOLATED GOOGLE / WEB BROWSER (INSIDE MANIFLIX.EXE) ----
+function openBuiltInBrowser(url = 'https://www.google.com/', broadcast = true) {
+  if (!hasNativeBrowser()) {
+    toast('İzole Google tarayıcı ManiFlix uygulamasında çalışır; ekran paylaşımı açılıyor...');
+    toggleScreenShare();
+    return;
+  }
+  if (broadcast && !sync.hasRemote()) {
+    if (!sync.remoteLocked && sync.role === 'guest') {
+      sync.takeRemote();
+    } else {
+      const holder = sync.getControllerMember();
+      toast(holder ? `Kumanda ${holder.name} kullanıcısında (kilitli).` : 'Kumanda kilitli.', 'err');
+      return;
+    }
+  }
+  if (state.isSharingScreen) toggleScreenShare();
+  state.viewingRemoteScreen = false;
+  state.currentMedia = null;
+  player.destroyHls();
+  player.destroyYouTube();
+  els.videoEl.srcObject = null;
+  els.emptyStage.classList.add('hidden');
+  els.streamStats.classList.add('hidden');
+  els.npPoster.classList.add('hidden');
+
+  state.browserOpen = true;
+  state.browserUrl = url;
+  els.npTitle.textContent = 'Google Tarayıcı';
+  els.npMeta.textContent = url.replace(/^https?:\/\//i, '').slice(0, 64);
+  els.openBrowserBtn.textContent = 'Google kapat';
+
+  postNative({
+    type: 'browser_open',
+    url,
+    remote: !broadcast,
+    ...getStageBoundsPayload(),
+  });
+  syncNativeBrowserOverlayVisibility();
+
+  if (broadcast) {
+    sync.broadcastBrowserUrl(url);
+  }
+}
+
+function closeBuiltInBrowser(broadcast = true) {
+  if (!state.browserOpen) return;
+  state.browserOpen = false;
+  state.browserUrl = '';
+  els.openBrowserBtn.textContent = 'Google';
+  postNative({ type: 'browser_close' });
+  if (!state.currentMedia && !state.isSharingScreen && !state.viewingRemoteScreen) {
+    els.npTitle.textContent = 'ManiFlix';
+    els.npMeta.textContent = '';
+    els.emptyStage.classList.remove('hidden');
+  }
+  if (broadcast && sync.hasRemote()) {
+    sync.broadcastBrowserClose();
+  }
+}
+
+function setupNativeBrowserBridge() {
+  if (!hasNativeBrowser()) return;
+  window.chrome.webview.addEventListener('message', (event) => {
+    let msg = event.data;
+    if (typeof msg === 'string') {
+      try { msg = JSON.parse(msg); } catch { return; }
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'browser_navigated' && msg.url) {
+      state.browserUrl = msg.url;
+      els.npMeta.textContent = msg.url.replace(/^https?:\/\//i, '').slice(0, 64);
+      if (!sync.hasRemote() && !sync.remoteLocked && sync.role === 'guest') {
+        sync.takeRemote();
+      }
+      if (sync.hasRemote()) {
+        sync.broadcastBrowserUrl(msg.url);
+      }
+    } else if (msg.type === 'browser_closed') {
+      closeBuiltInBrowser(true);
+    } else if (msg.type === 'browser_video_event') {
+      if (sync.hasRemote()) {
+        sync.broadcastBrowserVideo(msg);
+      }
+    }
+  });
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => sendBrowserBounds());
+    ro.observe(els.playerShell);
+  }
+  window.addEventListener('resize', () => sendBrowserBounds());
+  document.addEventListener('fullscreenchange', () => setTimeout(sendBrowserBounds, 60));
+}
+
 // ---- SCREEN / TAB SHARE (Google / any website at 1080p 60fps P2P) ----
 async function toggleScreenShare() {
+  if (state.browserOpen) closeBuiltInBrowser(false);
   if (state.isSharingScreen) {
     sync.stopScreenShare(false);
     state.isSharingScreen = false;
-    els.shareScreenBtn.textContent = 'Ekran paylaş';
+    els.shareScreenBtn.textContent = 'Ekran';
     els.videoEl.srcObject = null;
     els.videoEl.muted = false;
     els.npTitle.textContent = 'ManiFlix';
@@ -695,6 +838,7 @@ const player = new CinemaPlayer(els.videoEl, els.ytPlayerContainer, els.subtitle
 const prankAds = new PrankAdPlayer(els.prankAdOverlay, {
   onHostCancelAd: () => sync.cancelPrankAd(),
   onAdFinished: () => {
+    syncNativeBrowserOverlayVisibility();
     if (state.wasPlayingBeforeAd && state.currentMedia) {
       state.wasPlayingBeforeAd = false;
       player.playLocally();
@@ -709,6 +853,7 @@ function startPrankAdLocally({ adId, durationSec }) {
   state.wasPlayingBeforeAd = !!state.currentMedia && !player.isPaused();
   if (!player.isPaused()) player.pauseLocally();
   prankAds.play({ adId, durationSec: durationSec || 15, isHost: sync.isOwner });
+  syncNativeBrowserOverlayVisibility();
 }
 
 // ---- ROOM SYNC ----
@@ -748,8 +893,24 @@ const sync = new RoomSync({
   onReaction: (msg) => spawnReaction(msg.emoji, msg.senderId),
   onTungRain: (msg) => spawnTungRain(msg),
   onPrankAd: (msg) => startPrankAdLocally(msg),
-  onPrankAdStop: () => prankAds.stop(false),
+  onPrankAdStop: () => { prankAds.stop(false); syncNativeBrowserOverlayVisibility(); },
+  onRemoteBrowserUrl: (url) => {
+    if (!url) return;
+    if (hasNativeBrowser()) {
+      openBuiltInBrowser(url, false);
+    } else {
+      toast(`Odada tarayıcı açıldı: ${url}`);
+    }
+  },
+  onRemoteBrowserClose: () => {
+    closeBuiltInBrowser(false);
+  },
+  onRemoteBrowserVideo: (msg) => {
+    if (!state.browserOpen || !hasNativeBrowser()) return;
+    postNative({ type: 'browser_video_sync', action: msg.action || '', time: Number(msg.time) || 0, playing: !!msg.playing });
+  },
   onRemoteScreenStream: (remoteStream) => {
+    if (state.browserOpen) closeBuiltInBrowser(false);
     state.viewingRemoteScreen = true;
     state.currentMedia = null;
     player.destroyHls();
@@ -774,6 +935,7 @@ const sync = new RoomSync({
     hasMedia: !!state.currentMedia,
     media: state.currentMedia,
     subtitle: state.currentSubtitle,
+    browserUrl: state.browserOpen ? state.browserUrl : '',
     ...player.getState(),
   }),
   onRemoteLoadMedia: async (media, _tunnel, snapshot) => {
@@ -886,6 +1048,7 @@ function renderMembers(members) {
 
 // ---- MEDIA LOADING (YOUTUBE + STREMIO + DIRECT) ----
 async function loadMediaLocally(media, broadcastToRoom = true, startState = null) {
+  if (state.browserOpen) closeBuiltInBrowser(false);
   if (state.isSharingScreen) toggleScreenShare();
   state.viewingRemoteScreen = false;
   els.videoEl.srcObject = null;
@@ -1203,10 +1366,18 @@ function bindEvents() {
   });
   document.querySelectorAll('.modal-backdrop').forEach((bg) => {
     bg.addEventListener('click', (e) => {
-      if (e.target === bg && bg.id !== 'firstNameModal') bg.classList.add('hidden');
+      if (e.target === bg && bg.id !== 'firstNameModal') {
+        bg.classList.add('hidden');
+        syncNativeBrowserOverlayVisibility();
+      }
     });
   });
 
+  els.openBrowserBtn.addEventListener('click', () => {
+    if (state.browserOpen) closeBuiltInBrowser(true);
+    else openBuiltInBrowser('https://www.google.com/', true);
+  });
+  els.emptyBrowserBtn.addEventListener('click', () => openBuiltInBrowser('https://www.google.com/', true));
   els.shareScreenBtn.addEventListener('click', toggleScreenShare);
   els.emptyShareBtn.addEventListener('click', toggleScreenShare);
   els.openCatalogBtn.addEventListener('click', () => {
@@ -1326,8 +1497,8 @@ function bindEvents() {
     els.emojiPopover.classList.add('hidden');
   });
 
-  els.closeLightboxBtn.addEventListener('click', () => els.photoLightbox.classList.add('hidden'));
-  els.photoLightbox.addEventListener('click', (e) => { if (e.target === els.photoLightbox) els.photoLightbox.classList.add('hidden'); });
+  els.closeLightboxBtn.addEventListener('click', () => { els.photoLightbox.classList.add('hidden'); syncNativeBrowserOverlayVisibility(); });
+  els.photoLightbox.addEventListener('click', (e) => { if (e.target === els.photoLightbox) { els.photoLightbox.classList.add('hidden'); syncNativeBrowserOverlayVisibility(); } });
 
   els.remoteLockToggle.addEventListener('change', () => sync.setHostSettings({ remoteLocked: els.remoteLockToggle.checked }));
   els.autoPauseBufferToggle.addEventListener('change', () => sync.setHostSettings({ autoPauseBuffer: els.autoPauseBufferToggle.checked }));
@@ -1362,7 +1533,10 @@ function bindEvents() {
   els.modeSelect.addEventListener('change', () => {
     if (state.currentMedia && !state.currentMedia.youtubeId) loadMediaLocally(state.currentMedia, false, player.getState());
   });
-  els.toggleSidebarBtn.addEventListener('click', () => els.workspace.classList.toggle('sidebar-collapsed'));
+  els.toggleSidebarBtn.addEventListener('click', () => {
+    els.workspace.classList.toggle('sidebar-collapsed');
+    setTimeout(sendBrowserBounds, 40);
+  });
   els.fullscreenBtn.addEventListener('click', () => {
     if (!document.fullscreenElement) els.workspace.requestFullscreen?.();
     else document.exitFullscreen?.();
@@ -1374,7 +1548,7 @@ function bindEvents() {
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { els.photoLightbox.classList.add('hidden'); return; }
+    if (e.key === 'Escape') { els.photoLightbox.classList.add('hidden'); syncNativeBrowserOverlayVisibility(); return; }
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     if (e.code === 'Space') { e.preventDefault(); player.togglePlay(); }
     else if (e.code === 'ArrowLeft') { e.preventDefault(); player.seekBy(-10); }
@@ -1484,6 +1658,7 @@ async function init() {
   }
 
   bindEvents();
+  setupNativeBrowserBridge();
 
   // Fast 900ms parallel probe
   await Promise.all([probePcStorage(), refreshEngineHealth()]);

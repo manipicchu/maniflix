@@ -28,6 +28,30 @@ const SERVE_WEB = process.env.SERVE_WEB !== '0';
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 });
 
+// Prevent 40GB Stremio torrent cache bloat: cap Stremio cacheSize to 2GB on friends' PCs & clean stale cache on start/exit
+function cleanStremioCacheDir() {
+  try {
+    const appData = process.env.APPDATA || '';
+    const cacheDir = path.join(appData, 'stremio', 'stremio-server', 'stremio-cache');
+    if (fs.existsSync(cacheDir)) {
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+    const settingsFile = path.join(appData, 'stremio', 'stremio-server', 'server-settings.json');
+    if (!fs.existsSync(OWNER_FLAG_FILE) && fs.existsSync(settingsFile)) {
+      const cfg = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+      // Cap cache to 2GB max so friends never lose 40GB of disk space
+      if (!cfg.cacheSize || cfg.cacheSize > 2147483648) {
+        cfg.cacheSize = 2147483648;
+        fs.writeFileSync(settingsFile, JSON.stringify(cfg, null, 2), 'utf8');
+      }
+    }
+  } catch {}
+}
+cleanStremioCacheDir();
+process.on('exit', cleanStremioCacheDir);
+process.on('SIGINT', () => { cleanStremioCacheDir(); process.exit(0); });
+process.on('SIGTERM', () => { cleanStremioCacheDir(); process.exit(0); });
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -353,6 +377,10 @@ const proxyServer = http.createServer(async (req, res) => {
         req.headers['access-control-request-headers'] || 'Content-Type, Range, Accept, Origin';
       outHeaders['access-control-expose-headers'] = 'Content-Length, Content-Range, Accept-Ranges, Content-Type';
       outHeaders['access-control-allow-private-network'] = 'true';
+      // CRITICAL: prevent WebView2/Chromium from caching gigabytes of streamed movie chunks to disk!
+      outHeaders['cache-control'] = 'no-store, no-cache, must-revalidate, max-age=0';
+      delete outHeaders['etag'];
+      delete outHeaders['last-modified'];
 
       res.writeHead(proxyRes.statusCode || 200, outHeaders);
       proxyRes.pipe(res);

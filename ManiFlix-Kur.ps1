@@ -36,6 +36,7 @@ $filesToCopy = @(
     "Microsoft.Web.WebView2.WinForms.dll",
     "WebView2Loader.dll",
     "host-bridge.js",
+    "version.txt",
     "index.html",
     "styles.css",
     "app-url.txt"

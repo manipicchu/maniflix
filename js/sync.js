@@ -340,6 +340,26 @@ export class RoomSync {
     else if (this.role === 'guest') this._sendToHost({ type: 'request_subtitle_update', subtitle: subPayload });
   }
 
+  // ---- ISOLATED BUILT-IN GOOGLE BROWSER P2P SYNC ----
+  broadcastBrowserUrl(url) {
+    if (!this.hasRemote() || !url) return;
+    if (this.role === 'host') this._broadcast({ type: 'browser_url', url, senderId: this.selfId });
+    else if (this.role === 'guest') this._sendToHost({ type: 'controller_browser_url', url });
+  }
+
+  broadcastBrowserClose() {
+    if (!this.hasRemote()) return;
+    if (this.role === 'host') this._broadcast({ type: 'browser_close', senderId: this.selfId });
+    else if (this.role === 'guest') this._sendToHost({ type: 'controller_browser_close' });
+  }
+
+  broadcastBrowserVideo(ev) {
+    if (!this.hasRemote() || !ev) return;
+    const payload = { action: ev.action || '', time: Number(ev.time) || 0, playing: !!ev.playing };
+    if (this.role === 'host') this._broadcast({ type: 'browser_video', ...payload, senderId: this.selfId });
+    else if (this.role === 'guest') this._sendToHost({ type: 'controller_browser_video', ...payload });
+  }
+
   sendBuffering(isBuffering) {
     if (this.selfId && this.members.has(this.selfId)) this.members.get(this.selfId).buffering = isBuffering;
     if (this.role === 'host') this._broadcastMembers();
@@ -619,6 +639,25 @@ export class RoomSync {
           this._broadcast({ type: 'subtitle_update', subtitle: msg.subtitle }, conn.peer);
         }
         break;
+      case 'controller_browser_url':
+        if (this.controllerId === conn.peer && msg.url) {
+          this.cb.onRemoteBrowserUrl?.(msg.url);
+          this._broadcast({ type: 'browser_url', url: msg.url, senderId: conn.peer }, conn.peer);
+        }
+        break;
+      case 'controller_browser_close':
+        if (this.controllerId === conn.peer) {
+          this.cb.onRemoteBrowserClose?.();
+          this._broadcast({ type: 'browser_close', senderId: conn.peer }, conn.peer);
+        }
+        break;
+      case 'controller_browser_video':
+        if (this.controllerId === conn.peer) {
+          const out = { type: 'browser_video', action: msg.action, time: msg.time, playing: !!msg.playing, senderId: conn.peer };
+          this.cb.onRemoteBrowserVideo?.(out);
+          this._broadcast(out, conn.peer);
+        }
+        break;
       case 'request_sync': {
         const snap = this.cb.getHostSnapshot?.();
         if (snap) conn.send({ type: 'sync_pulse', ...snap, sentAt: Date.now() });
@@ -670,6 +709,7 @@ export class RoomSync {
         this.cb.onTunnelUpdate?.(this.hostTunnelUrl);
         if (msg.snapshot?.media) this.cb.onRemoteLoadMedia?.(msg.snapshot.media, this.hostTunnelUrl, msg.snapshot);
         if (msg.snapshot?.subtitle) this.cb.onRemoteSubtitle?.(msg.snapshot.subtitle);
+        if (msg.snapshot?.browserUrl) this.cb.onRemoteBrowserUrl?.(msg.snapshot.browserUrl);
         break;
       case 'remote_state':
         this.controllerId = msg.controllerId;
@@ -728,6 +768,15 @@ export class RoomSync {
         break;
       case 'screen_share_state':
         if (!msg.active) this.cb.onRemoteScreenEnded?.(msg.sharerId);
+        break;
+      case 'browser_url':
+        if (!this.hasRemote() && msg.url) this.cb.onRemoteBrowserUrl?.(msg.url);
+        break;
+      case 'browser_close':
+        if (!this.hasRemote()) this.cb.onRemoteBrowserClose?.();
+        break;
+      case 'browser_video':
+        if (!this.hasRemote()) this.cb.onRemoteBrowserVideo?.(msg);
         break;
     }
   }
