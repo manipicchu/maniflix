@@ -18,9 +18,13 @@ $hasStremio = (Test-Path "$env:LOCALAPPDATA\Programs\Stremio\stremio-runtime.exe
 if (-not $hasStremio) {
     Write-Host "[1/3] Arka plan yayin motoru (Stremio Service) kuruluyor..." -ForegroundColor Yellow
     if (Get-Command winget -ErrorAction SilentlyContinue) {
-        winget install --id Stremio.StremioService --exact --accept-package-agreements --accept-source-agreements --silent
+        try {
+            winget install --id Stremio.StremioService --exact --accept-package-agreements --accept-source-agreements --silent
+        } catch {
+            Write-Host "Not: Stremio Service kurulumu atlandi, uygulama yine de acilacak." -ForegroundColor Yellow
+        }
     } else {
-        Write-Host "UYARI: winget bulunamadi. Lutfen https://www.stremio.com/downloads adresinden Stremio Service kur." -ForegroundColor Yellow
+        Write-Host "UYARI: winget bulunamadi. Film/dizi icin https://www.stremio.com/downloads adresinden Stremio Service kurabilirsin." -ForegroundColor Yellow
     }
 } else {
     Write-Host "[1/3] Stremio yayin motoru zaten kurulu." -ForegroundColor Green

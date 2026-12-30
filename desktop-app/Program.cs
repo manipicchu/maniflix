@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -33,12 +34,353 @@ namespace ManiFlixDesktop
         }
     }
 
+    // Zero-dependency embedded loopback HTTP server (serves static ManiFlix UI files on 127.0.0.1
+    // AND acts as a Stremio CORS streaming reverse proxy on 127.0.0.1:11471 if Node/stremio-runtime is absent).
+    internal class EmbeddedLoopbackServer
+    {
+        private readonly string rootDir;
+        private readonly bool proxyMode;
+        private TcpListener listener;
+        private volatile bool running = false;
+
+        public int Port { get; private set; }
+
+        public EmbeddedLoopbackServer(string rootDir, bool proxyMode)
+        {
+            this.rootDir = rootDir;
+            this.proxyMode = proxyMode;
+        }
+
+        public bool Start(int preferredPort, bool allowFallbackPort)
+        {
+            try
+            {
+                listener = new TcpListener(IPAddress.Loopback, preferredPort);
+                listener.Start();
+                Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                running = true;
+                Task.Run(() => AcceptLoop());
+                return true;
+            }
+            catch
+            {
+                if (!allowFallbackPort) return false;
+                try
+                {
+                    listener = new TcpListener(IPAddress.Loopback, 0);
+                    listener.Start();
+                    Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                    running = true;
+                    Task.Run(() => AcceptLoop());
+                    return true;
+                }
+                catch { return false; }
+            }
+        }
+
+        public void Stop()
+        {
+            running = false;
+            try { if (listener != null) listener.Stop(); } catch { }
+        }
+
+        private void AcceptLoop()
+        {
+            while (running)
+            {
+                try
+                {
+                    TcpClient client = listener.AcceptTcpClient();
+                    Task.Run(() => HandleClient(client));
+                }
+                catch
+                {
+                    if (!running) break;
+                }
+            }
+        }
+
+        private void HandleClient(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    client.ReceiveTimeout = 10000;
+                    client.SendTimeout = 30000;
+                    NetworkStream ns = client.GetStream();
+
+                    // Read HTTP headers up to \r\n\r\n
+                    byte[] headerBuf = ReadHeaders(ns);
+                    if (headerBuf == null || headerBuf.Length == 0) return;
+
+                    string headerText = Encoding.ASCII.GetString(headerBuf);
+                    string[] lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                    if (lines.Length == 0) return;
+
+                    string[] reqParts = lines[0].Split(' ');
+                    if (reqParts.Length < 2) return;
+                    string method = reqParts[0].ToUpperInvariant();
+                    string rawTarget = reqParts[1];
+
+                    var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 1; i < lines.Length; i++)
+                    {
+                        int colon = lines[i].IndexOf(':');
+                        if (colon > 0)
+                        {
+                            string k = lines[i].Substring(0, colon).Trim();
+                            string v = lines[i].Substring(colon + 1).Trim();
+                            headers[k] = v;
+                        }
+                    }
+
+                    if (proxyMode)
+                    {
+                        HandleProxyRequest(ns, method, rawTarget, headers);
+                    }
+                    else
+                    {
+                        HandleStaticRequest(ns, method, rawTarget);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static byte[] ReadHeaders(NetworkStream ns)
+        {
+            using (var ms = new MemoryStream())
+            {
+                byte[] b = new byte[1];
+                int state = 0;
+                while (ms.Length < 32768)
+                {
+                    int n = ns.Read(b, 0, 1);
+                    if (n <= 0) break;
+                    byte c = b[0];
+                    ms.WriteByte(c);
+                    if (state == 0 && c == '\r') state = 1;
+                    else if (state == 1 && c == '\n') state = 2;
+                    else if (state == 2 && c == '\r') state = 3;
+                    else if (state == 3 && c == '\n') break;
+                    else state = (c == '\r') ? 1 : 0;
+                }
+                return ms.ToArray();
+            }
+        }
+
+        private void HandleStaticRequest(NetworkStream ns, string method, string rawTarget)
+        {
+            string pathOnly = rawTarget;
+            int qIdx = pathOnly.IndexOf('?');
+            if (qIdx >= 0) pathOnly = pathOnly.Substring(0, qIdx);
+            pathOnly = Uri.UnescapeDataString(pathOnly);
+            if (string.IsNullOrEmpty(pathOnly) || pathOnly == "/") pathOnly = "/index.html";
+
+            string rel = pathOnly.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
+            string fullPath = Path.GetFullPath(Path.Combine(rootDir, rel));
+            string fullRoot = Path.GetFullPath(rootDir);
+
+            if (!fullPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase) || !File.Exists(fullPath))
+            {
+                WriteSimpleResponse(ns, 404, "Not Found", "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("Not found"));
+                return;
+            }
+
+            byte[] data = File.ReadAllBytes(fullPath);
+            string mime = GetMimeType(Path.GetExtension(fullPath));
+            string head =
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: " + mime + "\r\n" +
+                "Content-Length: " + data.Length + "\r\n" +
+                "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Connection: close\r\n\r\n";
+            byte[] headBytes = Encoding.ASCII.GetBytes(head);
+            ns.Write(headBytes, 0, headBytes.Length);
+            if (method != "HEAD")
+            {
+                ns.Write(data, 0, data.Length);
+            }
+            ns.Flush();
+        }
+
+        private void HandleProxyRequest(NetworkStream ns, string method, string rawTarget, Dictionary<string, string> reqHeaders)
+        {
+            if (method == "OPTIONS")
+            {
+                string opt =
+                    "HTTP/1.1 204 No Content\r\n" +
+                    "Access-Control-Allow-Origin: *\r\n" +
+                    "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, HEAD, OPTIONS\r\n" +
+                    "Access-Control-Allow-Headers: Content-Type, Range, Accept, Origin\r\n" +
+                    "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n" +
+                    "Access-Control-Allow-Private-Network: true\r\n" +
+                    "Connection: close\r\n\r\n";
+                byte[] ob = Encoding.ASCII.GetBytes(opt);
+                ns.Write(ob, 0, ob.Length);
+                return;
+            }
+
+            // Fallback /local-api/* when host-bridge.js is absent: return { ok: false } so UI uses persistent localStorage cleanly
+            if (rawTarget.StartsWith("/local-api/", StringComparison.OrdinalIgnoreCase))
+            {
+                byte[] json = Encoding.UTF8.GetBytes("{\"ok\":false,\"isOwner\":false}");
+                WriteSimpleResponse(ns, 200, "OK", "application/json; charset=utf-8", json);
+                return;
+            }
+
+            // Streaming CORS reverse proxy to Stremio engine (127.0.0.1:11470)
+            try
+            {
+                var up = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:11470" + rawTarget);
+                up.Method = method;
+                up.Timeout = 15000;
+                up.ReadWriteTimeout = 30000;
+                up.AllowAutoRedirect = false;
+                up.KeepAlive = false;
+                up.Headers["Origin"] = "https://web.stremio.com";
+
+                string rangeVal;
+                if (reqHeaders.TryGetValue("Range", out rangeVal) && !string.IsNullOrEmpty(rangeVal))
+                {
+                    // Parse "bytes=start-end" cleanly for HttpWebRequest.AddRange
+                    var m = Regex.Match(rangeVal, @"bytes=(\d+)-(\d*)");
+                    if (m.Success)
+                    {
+                        long from = long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                        if (!string.IsNullOrEmpty(m.Groups[2].Value))
+                        {
+                            long to = long.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+                            up.AddRange(from, to);
+                        }
+                        else
+                        {
+                            up.AddRange(from);
+                        }
+                    }
+                }
+
+                string acceptVal;
+                if (reqHeaders.TryGetValue("Accept", out acceptVal) && !string.IsNullOrEmpty(acceptVal))
+                    up.Accept = acceptVal;
+
+                HttpWebResponse resp = null;
+                try
+                {
+                    resp = (HttpWebResponse)up.GetResponse();
+                }
+                catch (WebException wex)
+                {
+                    resp = wex.Response as HttpWebResponse;
+                    if (resp == null)
+                    {
+                        byte[] err = Encoding.UTF8.GetBytes("{\"error\":\"Stremio engine unreachable\"}");
+                        WriteSimpleResponse(ns, 502, "Bad Gateway", "application/json; charset=utf-8", err);
+                        return;
+                    }
+                }
+
+                using (resp)
+                {
+                    var sb = new StringBuilder();
+                    sb.AppendFormat("HTTP/1.1 {0} {1}\r\n", (int)resp.StatusCode, resp.StatusDescription);
+                    sb.Append("Access-Control-Allow-Origin: *\r\n");
+                    sb.Append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, Content-Type\r\n");
+                    sb.Append("Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n");
+
+                    foreach (string key in resp.Headers.AllKeys)
+                    {
+                        if (key == null) continue;
+                        if (key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("Cache-Control", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("ETag", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("Last-Modified", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("Access-Control-Allow-Origin", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("Access-Control-Expose-Headers", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        sb.Append(key).Append(": ").Append(resp.Headers[key]).Append("\r\n");
+                    }
+                    sb.Append("Connection: close\r\n\r\n");
+
+                    byte[] hb = Encoding.ASCII.GetBytes(sb.ToString());
+                    ns.Write(hb, 0, hb.Length);
+
+                    if (method != "HEAD")
+                    {
+                        using (Stream rs = resp.GetResponseStream())
+                        {
+                            if (rs != null)
+                            {
+                                byte[] buf = new byte[65536];
+                                int read;
+                                while ((read = rs.Read(buf, 0, buf.Length)) > 0)
+                                {
+                                    ns.Write(buf, 0, read);
+                                }
+                            }
+                        }
+                    }
+                    ns.Flush();
+                }
+            }
+            catch
+            {
+                try
+                {
+                    byte[] err = Encoding.UTF8.GetBytes("{\"error\":\"Proxy error\"}");
+                    WriteSimpleResponse(ns, 502, "Bad Gateway", "application/json; charset=utf-8", err);
+                }
+                catch { }
+            }
+        }
+
+        private static void WriteSimpleResponse(NetworkStream ns, int code, string reason, string contentType, byte[] body)
+        {
+            string head =
+                "HTTP/1.1 " + code + " " + reason + "\r\n" +
+                "Content-Type: " + contentType + "\r\n" +
+                "Content-Length: " + body.Length + "\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "Connection: close\r\n\r\n";
+            byte[] hb = Encoding.ASCII.GetBytes(head);
+            ns.Write(hb, 0, hb.Length);
+            ns.Write(body, 0, body.Length);
+            ns.Flush();
+        }
+
+        private static string GetMimeType(string ext)
+        {
+            switch ((ext ?? "").ToLowerInvariant())
+            {
+                case ".html": return "text/html; charset=utf-8";
+                case ".css": return "text/css; charset=utf-8";
+                case ".js": return "application/javascript; charset=utf-8";
+                case ".json": return "application/json; charset=utf-8";
+                case ".svg": return "image/svg+xml";
+                case ".png": return "image/png";
+                case ".jpg":
+                case ".jpeg": return "image/jpeg";
+                case ".webp": return "image/webp";
+                case ".gif": return "image/gif";
+                case ".ico": return "image/x-icon";
+                case ".mp3": return "audio/mpeg";
+                case ".wav": return "audio/wav";
+                default: return "application/octet-stream";
+            }
+        }
+    }
+
     internal class ManiFlixForm : Form
     {
-        private const string APP_VERSION = "1.2.1";
+        private const string APP_VERSION = "1.3.0";
         private const string GITHUB_RAW_BASE = "https://raw.githubusercontent.com/manipicchu/maniflix/main/";
         private const string VERSION_URL = GITHUB_RAW_BASE + "version.json";
         private const string DEFAULT_BROWSER_URL = "https://www.google.com/";
+        private const string CHROME_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
         // Video event observer injected into every page opened in the isolated browser view
         private const string VIDEO_SYNC_INJECT_JS = @"
@@ -118,6 +460,9 @@ namespace ManiFlixDesktop
         private readonly string appRoot;
         private readonly string localDataRoot;
 
+        private EmbeddedLoopbackServer embeddedWebServer;
+        private EmbeddedLoopbackServer embeddedProxyServer;
+        private int activeWebPort = 8765;
         private Process bridgeProc;
         private Process stremioProc;
 
@@ -150,14 +495,12 @@ namespace ManiFlixDesktop
 
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-            // Main ManiFlix UI WebView2
             webView = new WebView2
             {
                 Dock = DockStyle.Fill,
                 DefaultBackgroundColor = Color.FromArgb(12, 12, 11)
             };
 
-            // Isolated Embedded Google / Web Browser Panel (positioned over #playerShell)
             browserPanel = new Panel
             {
                 Visible = false,
@@ -200,8 +543,7 @@ namespace ManiFlixDesktop
                 if (e.KeyCode == Keys.Enter)
                 {
                     e.SuppressKeyPress = true;
-                    string target = NormalizeUserInputToUrl(urlBox.Text);
-                    NavigateBrowser(target, false);
+                    NavigateBrowser(NormalizeUserInputToUrl(urlBox.Text), false);
                 }
             };
 
@@ -240,7 +582,6 @@ namespace ManiFlixDesktop
             browserPanel.Controls.Add(browserView);
             browserPanel.Controls.Add(browserToolbar);
 
-            // Subtle dark overlay label shown ONLY while downloading an update
             updateOverlayLabel = new Label
             {
                 Visible = false,
@@ -291,11 +632,8 @@ namespace ManiFlixDesktop
             if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                 s.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 return s;
-
-            // Domain-like (no spaces and has a dot)
             if (!s.Contains(" ") && s.Contains(".") && !s.StartsWith("."))
                 return "https://" + s;
-
             return "https://www.google.com/search?q=" + Uri.EscapeDataString(s);
         }
 
@@ -303,14 +641,14 @@ namespace ManiFlixDesktop
         {
             try
             {
-                // 1) Wipe stale disk caches BEFORE launching WebView2 (reclaims 40GB cache bloat immediately!)
+                // 1) Wipe stale disk caches BEFORE launching Chromium engine (fixes 40GB cache bloat!)
                 await Task.Run(() => CleanAllCaches());
 
                 // 2) Check GitHub version.json on every startup (fast 2.5s timeout; auto-updates web files or exe!)
                 bool restartingForUpdate = await CheckAndApplyGitHubUpdateAsync();
                 if (restartingForUpdate) return;
 
-                // 3) Start background services + main WebView2 in parallel for fast boot
+                // 3) Start embedded zero-dependency loopback server + Stremio engine + WebView2 IN PARALLEL
                 var bgTask = Task.Run(() => EnsureBackgroundServices());
 
                 string userDataDir = Path.Combine(localDataRoot, "WebView2");
@@ -324,12 +662,14 @@ namespace ManiFlixDesktop
                 await webView.EnsureCoreWebView2Async(env);
 
                 var settings = webView.CoreWebView2.Settings;
+                settings.UserAgent = CHROME_USER_AGENT;
                 settings.AreDefaultContextMenusEnabled = false;
                 settings.AreBrowserAcceleratorKeysEnabled = false;
                 settings.IsStatusBarEnabled = false;
                 settings.IsZoomControlEnabled = false;
                 settings.AreDevToolsEnabled = false;
                 settings.IsSwipeNavigationEnabled = false;
+                settings.IsBuiltInErrorPageEnabled = false;
 
                 webView.CoreWebView2.ContainsFullScreenElementChanged += (sender, args) =>
                 {
@@ -354,9 +694,8 @@ namespace ManiFlixDesktop
 
                 await bgTask;
 
-                // ALWAYS serve via local HTTP loopback (http://127.0.0.1:8765/) so Stremio HLS (127.0.0.1:11471)
-                // NEVER hits HTTPS->HTTP Mixed Content blocks!
-                webView.CoreWebView2.Navigate("http://127.0.0.1:8765/");
+                // Navigate to our guaranteed-alive local loopback HTTP server!
+                webView.CoreWebView2.Navigate("http://127.0.0.1:" + activeWebPort + "/");
             }
             catch (Exception ex)
             {
@@ -367,7 +706,6 @@ namespace ManiFlixDesktop
         // ---- GITHUB AUTO-UPDATER (EVERY LAUNCH) ----
         private async Task<bool> CheckAndApplyGitHubUpdateAsync()
         {
-            // Never overwrite owner's live git workspace
             if (Directory.Exists(Path.Combine(appRoot, ".git"))) return false;
 
             string json = await Task.Run(() => DownloadStringWithTimeout(
@@ -398,7 +736,7 @@ namespace ManiFlixDesktop
                 return false;
             }
 
-            // Case B: Web/Bridge files changed -> download before loading UI so it applies immediately!
+            // Case B: Web/Bridge files changed -> download before loading UI
             if (!string.Equals(remoteVersion, localVersion, StringComparison.OrdinalIgnoreCase))
             {
                 List<string> files = ExtractJsonStringArray(json, "webFiles");
@@ -501,10 +839,7 @@ namespace ManiFlixDesktop
                 });
                 return true;
             }
-            catch
-            {
-                return false;
-            }
+            catch { return false; }
         }
 
         private static string DownloadStringWithTimeout(string url, int timeoutMs)
@@ -518,14 +853,12 @@ namespace ManiFlixDesktop
                 req.UserAgent = "ManiFlix/" + APP_VERSION;
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                {
                     return sr.ReadToEnd();
-                }
             }
             catch { return null; }
         }
 
-        // ---- BUILT-IN ISOLATED GOOGLE / WEB BROWSER BRIDGE ----
+        // ---- BUILT-IN ISOLATED GOOGLE / WEB BROWSER (CHROME USER-AGENT) ----
         private void HandleMainWebMessage(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return;
@@ -543,10 +876,7 @@ namespace ManiFlixDesktop
             {
                 string url = ExtractJsonString(raw, "url");
                 bool remote = ExtractJsonBool(raw, "remote");
-                if (!string.IsNullOrEmpty(url))
-                {
-                    OpenOrNavigateBrowserAsync(url, remote);
-                }
+                if (!string.IsNullOrEmpty(url)) OpenOrNavigateBrowserAsync(url, remote);
             }
             else if (msgType == "browser_bounds")
             {
@@ -591,7 +921,6 @@ namespace ManiFlixDesktop
             int py = Math.Max(0, (int)Math.Round(y * sy));
             int pw = Math.Max(200, (int)Math.Round(w * sx));
             int ph = Math.Max(160, (int)Math.Round(h * sy));
-
             browserPanel.SetBounds(px, py, pw, ph);
         }
 
@@ -600,10 +929,7 @@ namespace ManiFlixDesktop
             string target = NormalizeUserInputToUrl(url);
             browserOpen = true;
             if (browserPanel.Width < 100 || browserPanel.Height < 100)
-            {
-                // Fallback position over left video stage until JS sends exact bounds
                 browserPanel.SetBounds(0, 50, Math.Max(400, ClientSize.Width - 340), Math.Max(300, ClientSize.Height - 120));
-            }
             browserPanel.Visible = true;
             browserPanel.BringToFront();
 
@@ -624,6 +950,7 @@ namespace ManiFlixDesktop
                     await browserView.EnsureCoreWebView2Async(env);
 
                     var s = browserView.CoreWebView2.Settings;
+                    s.UserAgent = CHROME_USER_AGENT;
                     s.IsStatusBarEnabled = false;
                     s.AreDevToolsEnabled = false;
                     s.AreDefaultContextMenusEnabled = true;
@@ -689,10 +1016,7 @@ namespace ManiFlixDesktop
                         browserView.CoreWebView2.Navigate(pendingBrowserUrl);
                     }
                 }
-                catch
-                {
-                    browserInitializing = false;
-                }
+                catch { browserInitializing = false; }
                 return;
             }
 
@@ -723,10 +1047,7 @@ namespace ManiFlixDesktop
                 suppressNavEchoUntil = DateTime.UtcNow.AddSeconds(2);
                 try { browserView.CoreWebView2.Navigate("about:blank"); } catch { }
             }
-            if (notifyMainUi)
-            {
-                PostJsonToMainUi("{\"type\":\"browser_closed\"}");
-            }
+            if (notifyMainUi) PostJsonToMainUi("{\"type\":\"browser_closed\"}");
         }
 
         private void ApplyBrowserVideoSync(string action, double time, bool playing)
@@ -764,15 +1085,11 @@ namespace ManiFlixDesktop
 
             foreach (string d in dirsToWipe)
             {
-                try
-                {
-                    if (Directory.Exists(d)) Directory.Delete(d, true);
-                }
-                catch { }
+                try { if (Directory.Exists(d)) Directory.Delete(d, true); } catch { }
             }
         }
 
-        // ---- BACKGROUND SERVICES ----
+        // ---- BACKGROUND SERVICES (ZERO-DEPENDENCY EMBEDDED SERVERS + STREMIO) ----
         private string FindStremioRuntime(out string serverJsDir, out string serviceExe)
         {
             serverJsDir = null;
@@ -785,32 +1102,52 @@ namespace ManiFlixDesktop
             {
                 Path.Combine(localApp, "Programs", "Stremio"),
                 Path.Combine(localApp, "Programs", "StremioService"),
+                Path.Combine(localApp, "Programs", "Stremio Service"),
+                Path.Combine(localApp, "StremioService"),
                 Path.Combine(localApp, "Programs", "LNV", "Stremio-4"),
                 Path.Combine(progFiles, "StremioService"),
+                Path.Combine(progFiles, "Stremio Service"),
                 Path.Combine(progFiles86, "StremioService"),
+                Path.Combine(progFiles86, "Stremio Service"),
                 Path.Combine(progFiles, "Stremio"),
             };
 
+            string foundRuntime = null;
             foreach (string d in dirs)
             {
                 if (!Directory.Exists(d)) continue;
                 string svc = Path.Combine(d, "stremio-service.exe");
                 if (serviceExe == null && File.Exists(svc)) serviceExe = svc;
                 string rt = Path.Combine(d, "stremio-runtime.exe");
-                if (File.Exists(rt))
+                if (foundRuntime == null && File.Exists(rt))
                 {
+                    foundRuntime = rt;
                     if (File.Exists(Path.Combine(d, "server.js"))) serverJsDir = d;
-                    return rt;
                 }
             }
-            return null;
+            return foundRuntime;
         }
 
         private void EnsureBackgroundServices()
         {
+            // 0) ALWAYS start embedded C# static server first -> 100% immune to missing Node/Stremio!
+            if (!IsHttpAlive("http://127.0.0.1:8765/"))
+            {
+                embeddedWebServer = new EmbeddedLoopbackServer(appRoot, false);
+                if (embeddedWebServer.Start(8765, true))
+                {
+                    activeWebPort = embeddedWebServer.Port;
+                }
+            }
+            else
+            {
+                activeWebPort = 8765;
+            }
+
             string serverJsDir, serviceExe;
             string runtimeExe = FindStremioRuntime(out serverJsDir, out serviceExe);
 
+            // 1) Start Stremio streaming engine (11470) silently if installed and not already running
             if (!IsHttpAlive("http://127.0.0.1:11470/settings"))
             {
                 if (runtimeExe != null && serverJsDir != null)
@@ -819,18 +1156,44 @@ namespace ManiFlixDesktop
                     stremioProc = StartHiddenProcess(serviceExe, "", Path.GetDirectoryName(serviceExe));
             }
 
+            // 2) Start host-bridge.js (for full PC disk JSON storage when runtime exists),
+            //    OR fall back immediately to our zero-dependency embedded C# CORS proxy on 11471!
             if (!IsHttpAlive("http://127.0.0.1:11471/local-api/status"))
             {
                 string bridgeScript = Path.Combine(appRoot, "host-bridge.js");
-                string nodeExe = runtimeExe ?? "node.exe";
-                if (File.Exists(bridgeScript))
+                bool bridgeStarted = false;
+                if (runtimeExe != null && File.Exists(bridgeScript))
                 {
-                    bridgeProc = StartHiddenProcess(nodeExe, "\"" + bridgeScript + "\"", appRoot);
-                    for (int i = 0; i < 16; i++)
+                    var psi = new ProcessStartInfo
                     {
-                        if (IsHttpAlive("http://127.0.0.1:8765/")) break;
-                        Thread.Sleep(150);
+                        FileName = runtimeExe,
+                        Arguments = "\"" + bridgeScript + "\"",
+                        WorkingDirectory = appRoot,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden
+                    };
+                    psi.EnvironmentVariables["SERVE_WEB"] = "0"; // Embedded C# server already serves UI!
+                    try
+                    {
+                        bridgeProc = Process.Start(psi);
+                        for (int i = 0; i < 12; i++)
+                        {
+                            if (IsHttpAlive("http://127.0.0.1:11471/local-api/status"))
+                            {
+                                bridgeStarted = true;
+                                break;
+                            }
+                            Thread.Sleep(120);
+                        }
                     }
+                    catch { }
+                }
+
+                if (!bridgeStarted)
+                {
+                    embeddedProxyServer = new EmbeddedLoopbackServer(appRoot, true);
+                    embeddedProxyServer.Start(11471, false);
                 }
             }
         }
@@ -857,7 +1220,7 @@ namespace ManiFlixDesktop
             try
             {
                 var req = (HttpWebRequest)WebRequest.Create(url);
-                req.Timeout = 450;
+                req.Timeout = 350;
                 req.Method = "GET";
                 using (var resp = (HttpWebResponse)req.GetResponse())
                     return (int)resp.StatusCode >= 200 && (int)resp.StatusCode < 400;
@@ -890,6 +1253,8 @@ namespace ManiFlixDesktop
 
         private void ShutdownCleanup()
         {
+            try { if (embeddedWebServer != null) embeddedWebServer.Stop(); } catch { }
+            try { if (embeddedProxyServer != null) embeddedProxyServer.Stop(); } catch { }
             try { if (browserView != null) browserView.Dispose(); } catch { }
             try { if (webView != null) webView.Dispose(); } catch { }
             try { if (bridgeProc != null && !bridgeProc.HasExited) bridgeProc.Kill(); } catch { }
@@ -929,9 +1294,7 @@ namespace ManiFlixDesktop
             var m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\\[(.*?)\\]", RegexOptions.Singleline);
             if (!m.Success) return result;
             foreach (Match item in Regex.Matches(m.Groups[1].Value, "\"((?:\\\\.|[^\"\\\\])*)\""))
-            {
                 result.Add(Regex.Unescape(item.Groups[1].Value));
-            }
             return result;
         }
 
