@@ -414,7 +414,6 @@ function spawnReaction(emoji, senderId = null) {
 
 function spawnTungRain({ text, author, color }) {
   const phrase = String(text || 'TUNG TUNG TUNG SAHUR 🪵').trim();
-  appendSystemMsg(`🪵 ${author || 'Misafir'}: /tung ${phrase}`);
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (AC) {
@@ -888,7 +887,7 @@ const sync = new RoomSync({
   onRemoteDenied: (reason) => toast(reason, 'err'),
   onHostFetchStreams: (mediaType, videoId) => fetchStreamsForVideo(mediaType, videoId),
   onTunnelUpdate: () => updateEngineBadge(),
-  onSystemMessage: (text) => appendSystemMsg(text),
+  onSystemMessage: () => {},
   onChatMessage: (msg) => handleChatMessage(msg, true),
   onReaction: (msg) => spawnReaction(msg.emoji, msg.senderId),
   onTungRain: (msg) => spawnTungRain(msg),
@@ -948,11 +947,7 @@ const sync = new RoomSync({
     player.applyRemoteState(msg, oneWayMs, msg.action === 'seek');
   },
   onRemoteSubtitle: async (sub) => applySubtitleLocally(sub, false),
-  onGuestBuffering: (member, isBuff) => {
-    if (sync.autoPauseBuffer && isBuff && !player.isPaused()) {
-      appendSystemMsg(`${member.name} yükleniyor...`);
-    }
-  },
+  onGuestBuffering: () => {},
 });
 
 function renderMembers(members) {

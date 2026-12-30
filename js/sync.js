@@ -501,9 +501,8 @@ export class RoomSync {
       this.members.delete(conn.peer);
       if (this.controllerId === conn.peer || !this.members.has(this.controllerId)) {
         this.controllerId = this.selfId;
-        this._broadcastRemoteState(`Kumanda ${this.nickname} kullanıcısına geçti.`);
+        this._broadcastRemoteState();
       }
-      if (member) this.cb.onSystemMessage?.(`${member.name} ayrıldı.`);
       this._broadcastMembers();
     });
   }
@@ -524,7 +523,6 @@ export class RoomSync {
           hasLocalEngine: !!msg.hasLocalEngine,
         };
         this.members.set(conn.peer, member);
-        this.cb.onSystemMessage?.(`${member.name} katıldı.`);
         this._broadcastMembers();
         if (this.localScreenStream) this._callPeerWithScreen(conn.peer);
         const snap = this.cb.getHostSnapshot?.() || {};
@@ -626,8 +624,6 @@ export class RoomSync {
         break;
       case 'request_load_media':
         if (this.controllerId === conn.peer && msg.media) {
-          const m = this.members.get(conn.peer);
-          this.cb.onSystemMessage?.(`${m?.name || 'Misafir'} açtı: ${msg.media.title || 'Yayın'}`);
           // Relay to all other guests AND load on Host (sender already loading or gets same loadId)
           this._broadcast({ type: 'load_media', media: msg.media, hostTunnelUrl: this.hostTunnelUrl, sentAt: Date.now() }, conn.peer);
           this.cb.onRemoteLoadMedia?.(msg.media, this.hostTunnelUrl, null);
@@ -669,7 +665,6 @@ export class RoomSync {
   _broadcastRemoteState(notice = '') {
     const payload = { type: 'remote_state', controllerId: this.controllerId, remoteLocked: this.remoteLocked, autoPauseBuffer: this.autoPauseBuffer, notice };
     this.cb.onRemoteChange?.(payload);
-    if (notice) this.cb.onSystemMessage?.(notice);
     this._broadcast(payload);
   }
 
@@ -716,7 +711,6 @@ export class RoomSync {
         this.remoteLocked = !!msg.remoteLocked;
         this.autoPauseBuffer = !!msg.autoPauseBuffer;
         this.cb.onRemoteChange?.(msg);
-        if (msg.notice) this.cb.onSystemMessage?.(msg.notice);
         break;
       case 'remote_denied':
         this.cb.onRemoteDenied?.(msg.reason || 'Kumanda alınamadı.');
