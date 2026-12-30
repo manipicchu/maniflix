@@ -26,29 +26,36 @@
       <a href="./" class="wordmark" aria-label="ManiFlix">
         <img src="./assets/maniflix-logo.png" alt="ManiFlix" class="wordmark-img" />
       </a>
-      <button id="stremioStatusBtn" class="status-inline hidden" title="Sunucu ve eklenti ayarları">
-        <span class="dot checking" id="engineDot"></span>
-        <span id="engineStatusText">Stremio</span>
-      </button>
     </div>
 
     <div class="topbar-center">
-      <button id="presencePill" class="room-bar" type="button" title="Bağlantı ve senkron durumu">
-        <span class="dot checking" id="presenceDot"></span>
-        <span class="room-code" id="presenceText">Bağlanıyor...</span>
-      </button>
+      <nav class="mode-switcher" aria-label="İzleme modları">
+        <button id="openCatalogBtn" class="mode-pill" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4l15 8-15 8V4z"/></svg>
+          <span>Film / Dizi</span>
+        </button>
+        <button id="openBrowserBtn" class="mode-pill" type="button" title="FilmMakinesi ve izole tarayıcı">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          <span id="browserPillLabel">FilmMakinesi</span>
+        </button>
+        <button id="shareScreenBtn" class="mode-pill" type="button" title="Ekran veya sekme paylaş">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+          <span id="sharePillLabel">Ekran</span>
+        </button>
+      </nav>
     </div>
 
     <div class="topbar-right">
-      <button id="openBrowserBtn" class="btn secondary sm" title="Uygulama içinde izole Google tarayıcı aç">Google</button>
-      <button id="shareScreenBtn" class="btn quiet sm" title="Ekran veya sekme paylaş">Ekran</button>
-      <button id="openCatalogBtn" class="btn primary sm">Film seç</button>
-      <button id="openProfileBtn" class="profile-trigger" title="Profil">
+      <button id="chatLockBtn" class="icon-btn" type="button" title="Sohbeti kilitle (mouse sağa gelince açılır)">
+        <svg id="chatUnlockedIcon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+        <svg id="chatLockedIcon" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      </button>
+      <button id="openProfileBtn" class="profile-trigger" type="button" title="Profil">
         <span class="avatar sm" id="topbarAvatar">?</span>
         <span class="profile-trigger-name" id="topbarProfileName">Profil</span>
       </button>
-      <button id="openSettingsBtn" class="icon-btn hidden" title="Ayarlar">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+      <button id="openSettingsBtn" class="icon-btn hidden" type="button" title="Ayarlar">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
       </button>
     </div>
   </header>
@@ -57,6 +64,15 @@
   <main class="workspace" id="workspace">
     <section class="theater">
       <div class="player-shell is-empty" id="playerShell">
+        <!-- VIEWER REMOTE CONTROL BAR FOR LIVE HYPERBEAM BROWSER STREAM -->
+        <div class="remote-browser-bar hidden" id="remoteBrowserBar">
+          <button type="button" id="rbBackBtn" class="rb-btn" title="Geri">&larr;</button>
+          <button type="button" id="rbFwdBtn" class="rb-btn" title="İleri">&rarr;</button>
+          <button type="button" id="rbReloadBtn" class="rb-btn" title="Yenile">&#8635;</button>
+          <input type="text" id="rbUrlInput" class="rb-url" placeholder="FilmMakinesi veya Google araması yaz..." autocomplete="off" />
+          <button type="button" id="rbHomeBtn" class="rb-btn" title="FilmMakinesi">Ana Sayfa</button>
+          <span class="rb-badge" id="rbControlBadge">Canlı Tarayıcı</span>
+        </div>
         <video id="videoEl" playsinline></video>
         <div id="ytPlayerContainer" class="yt-container hidden"></div>
         <div class="drop-stage-hint hidden" id="dropStageHint">Video (.mp4/.mkv) veya altyazı (.srt/.vtt) bırak</div>
@@ -74,8 +90,8 @@
                 <span>Film / Dizi seç</span>
               </button>
               <button id="emptyBrowserBtn" class="btn secondary">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-                <span>Google'da ara</span>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                <span>FilmMakinesi</span>
               </button>
               <button id="emptyPasteBtn" class="btn quiet">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
@@ -180,15 +196,26 @@
       </div>
     </section>
 
+    <!-- HOVER EDGE TRIGGER WHEN CHAT IS LOCKED (AUTO-HIDE) -->
+    <div id="chatHoverEdge" class="chat-hover-edge hidden" title="Sohbeti görmek için üzerine gel">
+      <div class="chat-edge-grip"></div>
+      <span id="chatUnreadDot" class="chat-unread-dot hidden"></span>
+    </div>
+
     <!-- RIGHT RAIL: CHAT & MEMBERS -->
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-head">
         <div class="sidebar-tabs">
           <button class="stab active" data-tab="chat">Sohbet</button>
           <button class="stab" data-tab="queue">Sıra <span class="tab-count" id="queueCount">0</span></button>
-          <button class="stab" data-tab="members">Odadakiler <span class="tab-count" id="memberCount">1</span></button>
+          <button class="stab" data-tab="members">Oda <span class="tab-count" id="memberCount">1</span></button>
         </div>
-        <button id="clearChatBtn" class="text-action" title="Sohbet geçmişini temizle">Temizle</button>
+        <div class="sidebar-head-actions">
+          <button id="sidebarLockBtn" class="icon-btn xs" type="button" title="Sohbeti kilitle (mouse gelince açılsın)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </button>
+          <button id="clearChatBtn" class="text-action" title="Sohbet geçmişini temizle">Temizle</button>
+        </div>
       </div>
 
       <div class="tab-panel active" id="chatTab">

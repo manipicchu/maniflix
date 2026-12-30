@@ -71,6 +71,8 @@ export class RoomSync {
     this._pendingStreamRequests = new Map();
     this._remoteWaiters = [];
     this.localScreenStream = null;
+    this.localScreenMeta = null; // { isBrowserMirror, url }
+    this.activeBrowserHostId = null;
     this.mediaCalls = new Map();
   }
 
@@ -499,14 +501,24 @@ export class RoomSync {
     this._broadcast({ type: 'queue_update', queue: this.queue });
   }
 
-  // ---- ISOLATED BUILT-IN GOOGLE BROWSER P2P SYNC ----
-  broadcastBrowserUrl(url) {
+  // ---- ISOLATED BUILT-IN FILMMAKINESI / BROWSER P2P SYNC ----
+  broadcastBrowserUrl(url, forceSync = false) {
     if (!url) return;
     if (this.role === 'host') {
-      if (!this.hasRemote()) return;
-      this._broadcast({ type: 'browser_url', url, senderId: this.selfId });
+      if (!this.hasRemote() && !forceSync) return;
+      this._broadcast({ type: 'browser_url', url, forceSync: !!forceSync, senderId: this.selfId });
     } else if (this.role === 'guest') {
-      this._sendToHost({ type: 'controller_browser_url', url });
+      this._sendToHost({ type: 'controller_browser_url', url, forceSync: !!forceSync });
+    }
+  }
+
+  broadcastBrowserIframe(src) {
+    if (!src) return;
+    if (this.role === 'host') {
+      if (!this.hasRemote()) return;
+      this._broadcast({ type: 'browser_iframe', src, senderId: this.selfId });
+    } else if (this.role === 'guest') {
+      this._sendToHost({ type: 'controller_browser_iframe', src });
     }
   }
 
@@ -583,13 +595,55 @@ export class RoomSync {
     else this.cb.onPrankAdStop?.();
   }
 
-  // ---- P2P 1080p SCREEN / TAB SHARE ----
-  startScreenShare(stream) {
+  // ---- LIVE BROWSER REMOTE CONTROL (HYPERBEAM MODE) ----
+  sendBrowserRemoteInput(inputPayload) {
+    if (!this.hasRemote() || !inputPayload) return;
+    const msg = { type: 'browser_remote_input', ...inputPayload, senderId: this.selfId };
+    if (this.role === 'host') {
+      if (this.activeBrowserHostId && this.activeBrowserHostId !== this.selfId) {
+        const conn = this.connections.get(this.activeBrowserHostId);
+        if (conn?.open) { try { conn.send(msg); } catch {} }
+      }
+    } else if (this.role === 'guest') {
+      this._sendToHost(msg);
+    }
+  }
+
+  sendBrowserRemoteNav(navPayload) {
+    if (!this.hasRemote() || !navPayload) return;
+    const msg = { type: 'browser_remote_nav', ...navPayload, senderId: this.selfId };
+    if (this.role === 'host') {
+      if (this.activeBrowserHostId && this.activeBrowserHostId !== this.selfId) {
+        const conn = this.connections.get(this.activeBrowserHostId);
+        if (conn?.open) { try { conn.send(msg); } catch {} }
+      }
+    } else if (this.role === 'guest') {
+      this._sendToHost(msg);
+    }
+  }
+
+  // ---- P2P 1080p HIGH-BITRATE SCREEN / LIVE BROWSER MIRROR ----
+  startScreenShare(stream, meta = {}) {
     this.stopScreenShare(true);
     this.localScreenStream = stream;
+    this.localScreenMeta = { isBrowserMirror: !!meta.isBrowserMirror, url: meta.url || '' };
+    if (meta.isBrowserMirror) this.activeBrowserHostId = this.selfId;
+
+    const vTrack = stream.getVideoTracks?.()[0];
+    if (vTrack && 'contentHint' in vTrack) {
+      try { vTrack.contentHint = 'motion'; } catch {}
+    }
+
     const targets = this.getMembersArray().filter((m) => m.id && m.id !== this.selfId);
     targets.forEach((m) => this._callPeerWithScreen(m.id));
-    const notice = { type: 'screen_share_state', active: true, sharerId: this.selfId, sharerName: this.nickname };
+    const notice = {
+      type: 'screen_share_state',
+      active: true,
+      sharerId: this.selfId,
+      sharerName: this.nickname,
+      isBrowserMirror: !!meta.isBrowserMirror,
+      url: meta.url || '',
+    };
     if (this.role === 'host') this._broadcast(notice);
     else if (this.role === 'guest') this._sendToHost(notice);
   }
@@ -598,22 +652,47 @@ export class RoomSync {
     this.mediaCalls.forEach((c) => { try { c.close(); } catch {} });
     this.mediaCalls.clear();
     if (this.localScreenStream) {
+      const wasMirror = !!this.localScreenMeta?.isBrowserMirror;
       this.localScreenStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
       this.localScreenStream = null;
+      this.localScreenMeta = null;
+      if (this.activeBrowserHostId === this.selfId) this.activeBrowserHostId = null;
       if (!silent) {
-        const notice = { type: 'screen_share_state', active: false, sharerId: this.selfId };
+        const notice = { type: 'screen_share_state', active: false, sharerId: this.selfId, isBrowserMirror: wasMirror };
         if (this.role === 'host') this._broadcast(notice);
         else if (this.role === 'guest') this._sendToHost(notice);
       }
     }
   }
 
+  _boostCallBitrate(call) {
+    const pc = call?.peerConnection;
+    if (!pc) return;
+    const apply = () => {
+      try {
+        pc.getSenders().forEach((sender) => {
+          if (sender.track?.kind !== 'video') return;
+          const params = sender.getParameters();
+          if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+          params.encodings[0].maxBitrate = 4500000; // 4.5 Mbps crisp 1080p!
+          params.encodings[0].maxFramerate = 60;
+          params.degradationPreference = 'maintain-resolution';
+          sender.setParameters(params).catch(() => {});
+        });
+      } catch {}
+    };
+    setTimeout(apply, 600);
+    setTimeout(apply, 2200);
+  }
+
   _callPeerWithScreen(peerId) {
     if (!this.peer || !this.localScreenStream || !peerId || peerId === this.selfId) return;
+    if (this.mediaCalls.has(peerId)) return;
     try {
-      const call = this.peer.call(peerId, this.localScreenStream);
+      const call = this.peer.call(peerId, this.localScreenStream, { metadata: this.localScreenMeta || {} });
       if (call) {
         this.mediaCalls.set(peerId, call);
+        this._boostCallBitrate(call);
         call.on('close', () => this.mediaCalls.delete(peerId));
       }
     } catch {}
@@ -622,7 +701,8 @@ export class RoomSync {
   _handleIncomingCall(call) {
     try {
       call.answer();
-      call.on('stream', (remoteStream) => this.cb.onRemoteScreenStream?.(remoteStream, call.peer));
+      const meta = call.metadata || {};
+      call.on('stream', (remoteStream) => this.cb.onRemoteScreenStream?.(remoteStream, call.peer, meta));
       call.on('close', () => this.cb.onRemoteScreenEnded?.(call.peer));
     } catch {}
   }
@@ -812,8 +892,23 @@ export class RoomSync {
         }
         break;
       case 'screen_share_state':
+        if (msg.active && msg.isBrowserMirror) this.activeBrowserHostId = msg.sharerId;
+        else if (!msg.active && this.activeBrowserHostId === msg.sharerId) this.activeBrowserHostId = null;
         this._broadcast(msg, conn.peer);
+        this.cb.onRemoteScreenMeta?.(msg);
         if (!msg.active) this.cb.onRemoteScreenEnded?.(msg.sharerId);
+        break;
+      case 'browser_remote_input':
+      case 'browser_remote_nav':
+        if (this.controllerId === conn.peer) {
+          if (this.activeBrowserHostId === this.selfId) {
+            if (msg.type === 'browser_remote_input') this.cb.onLocalBrowserRemoteInput?.(msg);
+            else this.cb.onLocalBrowserRemoteNav?.(msg);
+          } else if (this.activeBrowserHostId) {
+            const targetConn = this.connections.get(this.activeBrowserHostId);
+            if (targetConn?.open) { try { targetConn.send(msg); } catch {} }
+          }
+        }
         break;
       case 'controller_playback':
       case 'controller_sync_pulse':
@@ -854,8 +949,14 @@ export class RoomSync {
           this.controllerId = conn.peer;
           this._broadcastRemoteState();
         }
-        this.cb.onRemoteBrowserUrl?.(msg.url);
-        this._broadcast({ type: 'browser_url', url: msg.url, senderId: conn.peer }, conn.peer);
+        this.cb.onRemoteBrowserUrl?.(msg.url, !!msg.forceSync);
+        this._broadcast({ type: 'browser_url', url: msg.url, forceSync: !!msg.forceSync, senderId: conn.peer }, conn.peer);
+        break;
+      case 'controller_browser_iframe':
+        if (this.controllerId === conn.peer && msg.src) {
+          this.cb.onRemoteBrowserIframe?.(msg.src);
+          this._broadcast({ type: 'browser_iframe', src: msg.src, senderId: conn.peer }, conn.peer);
+        }
         break;
       case 'controller_browser_close':
         if (this.controllerId === conn.peer) {
@@ -938,7 +1039,8 @@ export class RoomSync {
         this.cb.onTunnelUpdate?.(this.hostTunnelUrl);
         if (msg.snapshot?.media) this.cb.onRemoteLoadMedia?.(msg.snapshot.media, this.hostTunnelUrl, msg.snapshot);
         if (msg.snapshot?.subtitle) this.cb.onRemoteSubtitle?.(msg.snapshot.subtitle);
-        if (msg.snapshot?.browserUrl) this.cb.onRemoteBrowserUrl?.(msg.snapshot.browserUrl);
+        if (msg.snapshot?.browserUrl) this.cb.onRemoteBrowserUrl?.(msg.snapshot.browserUrl, true);
+        if (msg.snapshot?.browserIframe) this.cb.onRemoteBrowserIframe?.(msg.snapshot.browserIframe);
         break;
       case 'remote_state':
         this.controllerId = msg.controllerId;
@@ -973,6 +1075,14 @@ export class RoomSync {
         this.members.clear();
         (msg.members || []).forEach((m) => this.members.set(m.id, m));
         this.cb.onMembersChange?.(this.getMembersArray());
+        // If we are currently streaming our live browser/screen, automatically call any newly joined friend!
+        if (this.localScreenStream) {
+          this.getMembersArray().forEach((m) => {
+            if (m.id && m.id !== this.selfId && !this.mediaCalls.has(m.id)) {
+              this._callPeerWithScreen(m.id);
+            }
+          });
+        }
         break;
       case 'load_media':
         if (msg.hostTunnelUrl !== undefined) { this.hostTunnelUrl = msg.hostTunnelUrl || ''; this.cb.onTunnelUpdate?.(this.hostTunnelUrl); }
@@ -1001,10 +1111,22 @@ export class RoomSync {
         this.cb.onPrankAdStop?.();
         break;
       case 'screen_share_state':
+        if (msg.active && msg.isBrowserMirror) this.activeBrowserHostId = msg.sharerId;
+        else if (!msg.active && this.activeBrowserHostId === msg.sharerId) this.activeBrowserHostId = null;
+        this.cb.onRemoteScreenMeta?.(msg);
         if (!msg.active) this.cb.onRemoteScreenEnded?.(msg.sharerId);
         break;
+      case 'browser_remote_input':
+        this.cb.onLocalBrowserRemoteInput?.(msg);
+        break;
+      case 'browser_remote_nav':
+        this.cb.onLocalBrowserRemoteNav?.(msg);
+        break;
       case 'browser_url':
-        if (!this.hasRemote() && msg.url) this.cb.onRemoteBrowserUrl?.(msg.url);
+        if ((!this.hasRemote() || msg.forceSync) && msg.url) this.cb.onRemoteBrowserUrl?.(msg.url, !!msg.forceSync);
+        break;
+      case 'browser_iframe':
+        if (!this.hasRemote() && msg.src) this.cb.onRemoteBrowserIframe?.(msg.src);
         break;
       case 'browser_close':
         if (!this.hasRemote()) this.cb.onRemoteBrowserClose?.();

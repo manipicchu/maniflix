@@ -46,21 +46,30 @@ const els = {
   splashBar: $('splashBar'),
 
   workspace: $('workspace'),
-  presencePill: $('presencePill'),
-  presenceDot: $('presenceDot'),
-  presenceText: $('presenceText'),
-  stremioStatusBtn: $('stremioStatusBtn'),
-  engineDot: $('engineDot'),
-  engineStatusText: $('engineStatusText'),
   openBrowserBtn: $('openBrowserBtn'),
+  browserPillLabel: $('browserPillLabel'),
   shareScreenBtn: $('shareScreenBtn'),
+  sharePillLabel: $('sharePillLabel'),
   openCatalogBtn: $('openCatalogBtn'),
+  chatLockBtn: $('chatLockBtn'),
+  chatUnlockedIcon: $('chatUnlockedIcon'),
+  chatLockedIcon: $('chatLockedIcon'),
+  sidebarLockBtn: $('sidebarLockBtn'),
+  chatHoverEdge: $('chatHoverEdge'),
+  chatUnreadDot: $('chatUnreadDot'),
   openProfileBtn: $('openProfileBtn'),
   topbarAvatar: $('topbarAvatar'),
   topbarProfileName: $('topbarProfileName'),
   openSettingsBtn: $('openSettingsBtn'),
 
   playerShell: $('playerShell'),
+  remoteBrowserBar: $('remoteBrowserBar'),
+  rbBackBtn: $('rbBackBtn'),
+  rbFwdBtn: $('rbFwdBtn'),
+  rbReloadBtn: $('rbReloadBtn'),
+  rbUrlInput: $('rbUrlInput'),
+  rbHomeBtn: $('rbHomeBtn'),
+  rbControlBadge: $('rbControlBadge'),
   videoEl: $('videoEl'),
   ytPlayerContainer: $('ytPlayerContainer'),
   dropStageHint: $('dropStageHint'),
@@ -236,8 +245,13 @@ const state = {
   wasPlayingBeforeAd: false,
   isSharingScreen: false,
   viewingRemoteScreen: false,
+  viewingLiveBrowser: false,
   browserOpen: false,
+  browserStreamActive: false,
   browserUrl: '',
+  browserIframe: '',
+  chatLocked: false,
+  chatPeekTimer: null,
   loadSeq: 0,
   lastTungAt: 0,
   pausedForGuestBuffer: false,
@@ -293,10 +307,13 @@ function postNative(obj) {
 
 function getStageBoundsPayload() {
   const r = els.playerShell.getBoundingClientRect();
+  // When hover-chat overlay is currently peeking open, shrink browser width so chat stays 100% visible over FilmMakinesi!
+  const peekOpen = els.workspace.classList.contains('chat-autohide') && els.workspace.classList.contains('chat-peek-open');
+  const peekOffset = peekOpen ? 258 : 0;
   return {
     x: r.left,
     y: r.top,
-    w: r.width,
+    w: Math.max(200, r.width - peekOffset),
     h: r.height,
     vw: window.innerWidth,
     vh: window.innerHeight,
@@ -405,6 +422,9 @@ function renderChatMessageEl(msg) {
 
 async function handleChatMessage(msg, shouldPersist = true) {
   renderChatMessageEl(msg);
+  if (state.chatLocked && !els.workspace.classList.contains('chat-peek-open') && !msg.self) {
+    els.chatUnreadDot?.classList.remove('hidden');
+  }
   if (shouldPersist) await persistChatMessage(getCurrentRoomKey(), msg);
 }
 
@@ -640,21 +660,11 @@ function getEffectiveEngineBase() {
 }
 
 function updateEngineBadge() {
-  if (state.localEngineOnline) {
-    els.engineDot.className = 'dot online';
-    els.engineStatusText.textContent = `Stremio ${state.localEngineVersion}`;
-  } else if (sync.role === 'guest' && sync.hostTunnelUrl) {
-    els.engineDot.className = 'dot online';
-    els.engineStatusText.textContent = 'Host sunucusu';
-  } else {
-    els.engineDot.className = 'dot offline';
-    els.engineStatusText.textContent = 'Stremio kapalı';
-  }
+  updateDiagModal();
 }
 
 function updateStorageStatusUI() {
   els.openSettingsBtn.classList.toggle('hidden', !sync.isOwner);
-  els.stremioStatusBtn.classList.toggle('hidden', !sync.isOwner);
   els.chatStorageFoot.classList.toggle('hidden', !sync.isOwner);
   if (sync.isOwner && isPcDiskStorageActive()) {
     els.chatStorageFoot.textContent = 'PC kaydı aktif';
@@ -663,14 +673,42 @@ function updateStorageStatusUI() {
 }
 
 function updatePresenceUI() {
-  const count = Math.max(1, sync.getMembersArray().length);
-  if (sync.role === 'solo') {
-    els.presenceDot.className = 'dot checking';
-    els.presenceText.textContent = 'Bağlanıyor...';
-  } else {
-    els.presenceDot.className = 'dot online';
-    els.presenceText.textContent = count === 1 ? 'Çevrimiçi' : `${count} kişi çevrimiçi`;
+  updateDiagModal();
+}
+
+// ---- COMPACT CHAT AUTO-HIDE LOCK (mouse right edge -> slide out!) ----
+function setChatLockState(locked) {
+  state.chatLocked = !!locked;
+  try { localStorage.setItem('maniflix_chat_locked', state.chatLocked ? '1' : '0'); } catch {}
+  els.workspace.classList.toggle('chat-autohide', state.chatLocked);
+  els.workspace.classList.remove('chat-peek-open');
+  els.chatHoverEdge?.classList.toggle('hidden', !state.chatLocked);
+  els.chatLockBtn?.classList.toggle('locked', state.chatLocked);
+  els.sidebarLockBtn?.classList.toggle('locked', state.chatLocked);
+  els.chatUnlockedIcon?.classList.toggle('hidden', state.chatLocked);
+  els.chatLockedIcon?.classList.toggle('hidden', !state.chatLocked);
+  if (!state.chatLocked) els.chatUnreadDot?.classList.add('hidden');
+  setTimeout(sendBrowserBounds, 60);
+}
+
+function openChatPeek() {
+  if (!state.chatLocked) return;
+  clearTimeout(state.chatPeekTimer);
+  els.chatUnreadDot?.classList.add('hidden');
+  if (!els.workspace.classList.contains('chat-peek-open')) {
+    els.workspace.classList.add('chat-peek-open');
+    setTimeout(sendBrowserBounds, 30);
   }
+}
+
+function scheduleChatPeekClose() {
+  if (!state.chatLocked) return;
+  clearTimeout(state.chatPeekTimer);
+  state.chatPeekTimer = setTimeout(() => {
+    if (document.activeElement === els.chatInput) return;
+    els.workspace.classList.remove('chat-peek-open');
+    setTimeout(sendBrowserBounds, 30);
+  }, 260);
 }
 
 function updateRemoteUI() {
@@ -799,10 +837,36 @@ async function openLocalVideoFile(file) {
   toast('Yerel dosya açıldı. Arkadaşında da aynı dosya varsa oynat/duraklat senkron çalışır.', 'ok');
 }
 
-// ---- BUILT-IN ISOLATED GOOGLE / WEB BROWSER (INSIDE MANIFLIX.EXE) ----
-async function openBuiltInBrowser(url = 'https://www.google.com/', broadcast = true) {
+const DEFAULT_SITE_URL = 'https://filmmakinesi.to/';
+
+// ---- LIVE 1080p HYPERBEAM BROWSER MIRROR (1 HOST STREAMS FILMMAKINESI PIXEL-FOR-PIXEL TO EVERYONE!) ----
+async function startLiveBrowserMirrorStream() {
+  if (!state.browserOpen || state.browserStreamActive) return;
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      windowAudio: 'window',
+      systemAudio: 'include',
+    });
+    state.browserStreamActive = true;
+    const hasAudio = stream.getAudioTracks().length > 0;
+    sync.startScreenShare(stream, { isBrowserMirror: true, url: state.browserUrl });
+    els.npMeta.textContent = hasAudio ? 'Canlı 1080p sesli yayın' : 'Canlı 1080p görüntü yayını';
+
+    stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+      state.browserStreamActive = false;
+      if (state.browserOpen) closeBuiltInBrowser(true);
+    });
+  } catch (err) {
+    // Graceful fallback: if auto-capture fails on an older OS, keep local browser open
+    state.browserStreamActive = false;
+  }
+}
+
+async function openBuiltInBrowser(url = DEFAULT_SITE_URL, broadcast = true) {
   if (!hasNativeBrowser()) {
-    toast('İzole Google tarayıcı ManiFlix uygulamasında çalışır; ekran paylaşımı açılıyor...');
+    toast('Canlı FilmMakinesi tarayıcısı ManiFlix uygulamasında çalışır; ekran paylaşımı açılıyor...');
     toggleScreenShare();
     return;
   }
@@ -813,6 +877,9 @@ async function openBuiltInBrowser(url = 'https://www.google.com/', broadcast = t
   if (state.isSharingScreen) toggleScreenShare();
   stopStatsPolling();
   state.viewingRemoteScreen = false;
+  state.viewingLiveBrowser = false;
+  els.playerShell.classList.remove('live-browser-viewer');
+  els.remoteBrowserBar.classList.add('hidden');
   state.currentMedia = null;
   state.currentLoadId = null;
   els.syncDriftPill.classList.add('hidden');
@@ -824,37 +891,67 @@ async function openBuiltInBrowser(url = 'https://www.google.com/', broadcast = t
 
   state.browserOpen = true;
   state.browserUrl = url;
-  els.npTitle.textContent = 'Google Tarayıcı';
-  els.npMeta.textContent = url.replace(/^https?:\/\//i, '').slice(0, 64);
-  els.openBrowserBtn.textContent = 'Google kapat';
+  els.npTitle.textContent = 'FilmMakinesi (Canlı)';
+  els.npMeta.textContent = 'Canlı yayın başlatılıyor...';
+  els.openBrowserBtn.classList.add('active');
 
   postNative({
     type: 'browser_open',
     url,
-    remote: !broadcast,
+    remote: false,
     ...getStageBoundsPayload(),
   });
   syncNativeBrowserOverlayVisibility();
-
-  if (broadcast) {
-    sync.broadcastBrowserUrl(url);
-  }
 }
 
 function closeBuiltInBrowser(broadcast = true) {
   if (!state.browserOpen) return;
   state.browserOpen = false;
   state.browserUrl = '';
-  els.openBrowserBtn.textContent = 'Google';
+  state.browserIframe = '';
+  if (state.browserStreamActive) {
+    state.browserStreamActive = false;
+    sync.stopScreenShare(false);
+  }
+  els.openBrowserBtn.classList.remove('active');
   postNative({ type: 'browser_close' });
   if (!state.currentMedia && !state.isSharingScreen && !state.viewingRemoteScreen) {
     els.npTitle.textContent = 'ManiFlix';
     els.npMeta.textContent = '';
     setStageEmpty(true);
   }
-  if (broadcast && sync.hasRemote()) {
-    sync.broadcastBrowserClose();
+}
+
+function getNormalizedVideoCoords(ev) {
+  const v = els.videoEl;
+  const rect = v.getBoundingClientRect();
+  const vw = v.videoWidth || rect.width;
+  const vh = v.videoHeight || rect.height;
+  if (!vw || !vh || !rect.width || !rect.height) return null;
+  const videoAspect = vw / vh;
+  const elemAspect = rect.width / rect.height;
+  let drawW = rect.width, drawH = rect.height, offX = 0, offY = 0;
+  if (elemAspect > videoAspect) {
+    drawW = rect.height * videoAspect;
+    offX = (rect.width - drawW) / 2;
+  } else {
+    drawH = rect.width / videoAspect;
+    offY = (rect.height - drawH) / 2;
   }
+  const x = ev.clientX - rect.left - offX;
+  const y = ev.clientY - rect.top - offY;
+  if (x < 0 || y < 0 || x > drawW || y > drawH) return null;
+  return { nx: x / drawW, ny: y / drawH };
+}
+
+function updateRemoteBrowserBarUI() {
+  const show = state.viewingLiveBrowser;
+  els.remoteBrowserBar.classList.toggle('hidden', !show);
+  els.playerShell.classList.toggle('live-browser-viewer', show);
+  if (!show) return;
+  const canControl = sync.hasRemote();
+  els.rbControlBadge.textContent = canControl ? 'Kontrol sende' : 'İzliyorsun';
+  els.rbUrlInput.disabled = !canControl;
 }
 
 function setupNativeBrowserBridge() {
@@ -866,12 +963,14 @@ function setupNativeBrowserBridge() {
     }
     if (!msg || typeof msg !== 'object') return;
 
-    if (msg.type === 'browser_navigated' && msg.url) {
+    if (msg.type === 'browser_stage_ready') {
+      // Once ManiFlixStage window is up, automatically start live 1080p P2P WebRTC stream!
+      setTimeout(() => startLiveBrowserMirrorStream(), 350);
+    } else if (msg.type === 'browser_navigated' && msg.url) {
       state.browserUrl = msg.url;
-      els.npMeta.textContent = msg.url.replace(/^https?:\/\//i, '').slice(0, 64);
-      // Only relay URL if we ALREADY hold Kumanda (prevents guest redirects from stealing Kumanda!)
-      if (sync.hasRemote()) {
-        sync.broadcastBrowserUrl(msg.url);
+      els.rbUrlInput.value = msg.url;
+      if (state.browserStreamActive) {
+        sync._broadcast?.({ type: 'screen_share_state', active: true, sharerId: sync.selfId, sharerName: sync.nickname, isBrowserMirror: true, url: msg.url });
       }
     } else if (msg.type === 'browser_open_requested' && msg.url) {
       openBuiltInBrowser(msg.url, true);
@@ -879,10 +978,6 @@ function setupNativeBrowserBridge() {
       setTimeout(sendBrowserBounds, 60);
     } else if (msg.type === 'browser_closed') {
       closeBuiltInBrowser(true);
-    } else if (msg.type === 'browser_video_event') {
-      if (sync.hasRemote()) {
-        sync.broadcastBrowserVideo(msg);
-      }
     }
   });
 
@@ -900,7 +995,8 @@ async function toggleScreenShare() {
   if (state.isSharingScreen) {
     sync.stopScreenShare(false);
     state.isSharingScreen = false;
-    els.shareScreenBtn.textContent = 'Ekran';
+    els.shareScreenBtn.classList.remove('active');
+    if (els.sharePillLabel) els.sharePillLabel.textContent = 'Ekran';
     els.videoEl.srcObject = null;
     els.videoEl.muted = false;
     els.npTitle.textContent = 'ManiFlix';
@@ -932,7 +1028,8 @@ async function toggleScreenShare() {
     els.videoEl.play().catch(() => {});
     els.npTitle.textContent = 'Canlı Ekran Paylaşımı';
     els.npMeta.textContent = `${sync.nickname} paylaşıyor`;
-    els.shareScreenBtn.textContent = 'Paylaşımı durdur';
+    els.shareScreenBtn.classList.add('active');
+    if (els.sharePillLabel) els.sharePillLabel.textContent = 'Durdur';
     sync.startScreenShare(stream);
 
     stream.getVideoTracks()[0]?.addEventListener('ended', () => {
@@ -1048,17 +1145,13 @@ const sync = new RoomSync({
   },
   onQueueChange: (queue) => renderQueueList(queue),
   onTelemetryUpdate: () => updateDiagModal(),
-  onConnectionState: (st) => {
-    if (st === 'reconnecting') {
-      els.presenceDot.className = 'dot checking';
-      els.presenceText.textContent = 'Yeniden bağlanıyor...';
-    }
-  },
+  onConnectionState: () => updateDiagModal(),
   onRemoteChange: ({ remoteLocked, autoPauseBuffer }) => {
     els.remoteLockToggle.checked = !!remoteLocked;
     els.autoPauseBufferToggle.checked = !!autoPauseBuffer;
     renderMembers(sync.getMembersArray());
     updateRemoteUI();
+    updateRemoteBrowserBarUI();
   },
   onRemoteDenied: (reason) => toast(reason, 'err'),
   onHostFetchStreams: (mediaType, videoId) => fetchStreamsForVideo(mediaType, videoId),
@@ -1069,13 +1162,18 @@ const sync = new RoomSync({
   onTungRain: (msg) => spawnTungRain(msg),
   onPrankAd: (msg) => startPrankAdLocally(msg),
   onPrankAdStop: () => { prankAds.stop(false); syncNativeBrowserOverlayVisibility(); },
-  onRemoteBrowserUrl: (url) => {
+  onRemoteBrowserUrl: (url, forceSync = false) => {
     if (!url) return;
     if (hasNativeBrowser()) {
-      openBuiltInBrowser(url, false);
+      openBuiltInBrowser(url, false, forceSync);
     } else {
-      toast(`Odada tarayıcı açıldı: ${url}`);
+      toast(`Odada açıldı: ${url}`);
     }
+  },
+  onRemoteBrowserIframe: (src) => {
+    if (!src || !state.browserOpen || !hasNativeBrowser()) return;
+    state.browserIframe = src;
+    postNative({ type: 'browser_iframe_sync', src });
   },
   onRemoteBrowserClose: () => {
     closeBuiltInBrowser(false);
@@ -1084,9 +1182,24 @@ const sync = new RoomSync({
     if (!state.browserOpen || !hasNativeBrowser()) return;
     postNative({ type: 'browser_video_sync', action: msg.action || '', time: Number(msg.time) || 0, playing: !!msg.playing });
   },
-  onRemoteScreenStream: (remoteStream) => {
+  onLocalBrowserRemoteInput: (msg) => {
+    if (!state.browserOpen || !hasNativeBrowser()) return;
+    postNative({ type: 'browser_remote_input', ...msg });
+  },
+  onLocalBrowserRemoteNav: (msg) => {
+    if (!state.browserOpen || !hasNativeBrowser()) return;
+    postNative({ type: 'browser_remote_nav', ...msg });
+  },
+  onRemoteScreenMeta: (msg) => {
+    if (msg.active && msg.isBrowserMirror && msg.url && state.viewingLiveBrowser) {
+      els.rbUrlInput.value = msg.url;
+      els.npMeta.textContent = msg.url.replace(/^https?:\/\//i, '').slice(0, 64);
+    }
+  },
+  onRemoteScreenStream: (remoteStream, _peerId, meta = {}) => {
     if (state.browserOpen) closeBuiltInBrowser(false);
     state.viewingRemoteScreen = true;
+    state.viewingLiveBrowser = !!meta.isBrowserMirror;
     state.currentMedia = null;
     player.destroyHls();
     player.destroyYouTube();
@@ -1094,13 +1207,17 @@ const sync = new RoomSync({
     els.videoEl.classList.remove('hidden');
     els.videoEl.srcObject = remoteStream;
     els.videoEl.muted = false;
-    els.videoEl.play().catch(() => setBanner(true, 'Canlı yayını izlemek için ekrana tıkla'));
-    els.npTitle.textContent = 'Canlı Ekran Paylaşımı';
-    els.npMeta.textContent = 'P2P Canlı Akış';
+    els.videoEl.play().catch(() => setBanner(true, 'Canlı yayını başlatmak için ekrana tıkla'));
+    els.npTitle.textContent = meta.isBrowserMirror ? 'FilmMakinesi (Canlı)' : 'Canlı Ekran Paylaşımı';
+    els.npMeta.textContent = meta.url ? meta.url.replace(/^https?:\/\//i, '').slice(0, 64) : 'P2P 1080p Canlı Akış';
+    if (meta.url) els.rbUrlInput.value = meta.url;
+    updateRemoteBrowserBarUI();
   },
   onRemoteScreenEnded: () => {
     if (!state.viewingRemoteScreen) return;
     state.viewingRemoteScreen = false;
+    state.viewingLiveBrowser = false;
+    updateRemoteBrowserBarUI();
     els.videoEl.srcObject = null;
     els.npTitle.textContent = 'ManiFlix';
     els.npMeta.textContent = '';
@@ -1111,6 +1228,7 @@ const sync = new RoomSync({
     media: state.currentMedia,
     subtitle: state.currentSubtitle,
     browserUrl: state.browserOpen ? state.browserUrl : '',
+    browserIframe: state.browserOpen ? state.browserIframe : '',
     ...player.getState(),
   }),
   onRemoteLoadMedia: async (media, _tunnel, snapshot) => {
@@ -1581,10 +1699,16 @@ function bindEvents() {
     });
   });
 
-  els.presencePill.addEventListener('click', () => {
-    openModal('diagModal');
-    updateDiagModal();
+  els.chatLockBtn?.addEventListener('click', () => setChatLockState(!state.chatLocked));
+  els.sidebarLockBtn?.addEventListener('click', () => setChatLockState(!state.chatLocked));
+  els.chatHoverEdge?.addEventListener('mouseenter', openChatPeek);
+  els.chatHoverEdge?.addEventListener('click', openChatPeek);
+  els.sidebar.addEventListener('mouseenter', () => { if (state.chatLocked) openChatPeek(); });
+  els.sidebar.addEventListener('mouseleave', scheduleChatPeekClose);
+  els.chatInput.addEventListener('blur', () => {
+    if (state.chatLocked && !els.sidebar.matches(':hover')) scheduleChatPeekClose();
   });
+
   els.diagResyncBtn.addEventListener('click', () => {
     sync.requestFullSync();
     toast('Eşitleme istendi.');
@@ -1618,9 +1742,9 @@ function bindEvents() {
 
   els.openBrowserBtn.addEventListener('click', () => {
     if (state.browserOpen) closeBuiltInBrowser(true);
-    else openBuiltInBrowser('https://www.google.com/', true);
+    else openBuiltInBrowser(DEFAULT_SITE_URL, true);
   });
-  els.emptyBrowserBtn.addEventListener('click', () => openBuiltInBrowser('https://www.google.com/', true));
+  els.emptyBrowserBtn.addEventListener('click', () => openBuiltInBrowser(DEFAULT_SITE_URL, true));
   els.shareScreenBtn.addEventListener('click', toggleScreenShare);
   els.emptyShareBtn.addEventListener('click', toggleScreenShare);
   els.openCatalogBtn.addEventListener('click', () => {
@@ -1638,7 +1762,6 @@ function bindEvents() {
     renderConfiguredAddons();
     openModal('settingsModal');
   });
-  els.stremioStatusBtn.addEventListener('click', () => { if (sync.isOwner) els.openSettingsBtn.click(); });
 
   // Profile modal
   els.chooseAvatarBtn.addEventListener('click', () => els.profileAvatarFile.click());
@@ -1793,9 +1916,56 @@ function bindEvents() {
     }
     player.togglePlay();
   };
+  // Viewer Remote Control interactions on Live Browser Mirror (click, scroll, keyboard, URL bar!)
+  els.rbBackBtn?.addEventListener('click', () => sync.sendBrowserRemoteNav({ action: 'back' }));
+  els.rbFwdBtn?.addEventListener('click', () => sync.sendBrowserRemoteNav({ action: 'forward' }));
+  els.rbReloadBtn?.addEventListener('click', () => sync.sendBrowserRemoteNav({ action: 'reload' }));
+  els.rbHomeBtn?.addEventListener('click', () => sync.sendBrowserRemoteNav({ action: 'home' }));
+  els.rbUrlInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const val = els.rbUrlInput.value.trim();
+      if (val) sync.sendBrowserRemoteNav({ action: 'goto', url: val });
+      els.rbUrlInput.blur();
+    }
+  });
+
+  let lastRemoteMoveAt = 0;
+  els.videoEl.addEventListener('mousemove', (e) => {
+    if (!state.viewingLiveBrowser || !sync.hasRemote()) return;
+    const now = Date.now();
+    if (now - lastRemoteMoveAt < 55) return;
+    lastRemoteMoveAt = now;
+    const pt = getNormalizedVideoCoords(e);
+    if (pt) sync.sendBrowserRemoteInput({ kind: 'move', ...pt });
+  });
+  els.videoEl.addEventListener('wheel', (e) => {
+    if (!state.viewingLiveBrowser || !sync.hasRemote()) return;
+    e.preventDefault();
+    const pt = getNormalizedVideoCoords(e);
+    if (pt) sync.sendBrowserRemoteInput({ kind: 'wheel', ...pt, deltaY: Math.round(e.deltaY) });
+  }, { passive: false });
+  els.videoEl.addEventListener('dblclick', (e) => {
+    if (!state.viewingLiveBrowser || !sync.hasRemote()) return;
+    const pt = getNormalizedVideoCoords(e);
+    if (pt) sync.sendBrowserRemoteInput({ kind: 'dblclick', ...pt, button: 'left' });
+  });
+
   els.playPauseBtn.addEventListener('click', guardedPlayToggle);
-  els.videoEl.addEventListener('click', () => {
-    if (state.viewingRemoteScreen) { els.videoEl.play().catch(() => {}); setBanner(false); return; }
+  els.videoEl.addEventListener('click', (e) => {
+    if (state.viewingRemoteScreen) {
+      els.videoEl.play().catch(() => {});
+      setBanner(false);
+      if (state.viewingLiveBrowser) {
+        if (!sync.hasRemote()) {
+          toast('Kontrol etmek için "Kumandayı al" tuşuna bas.');
+          return;
+        }
+        const pt = getNormalizedVideoCoords(e);
+        if (pt) sync.sendBrowserRemoteInput({ kind: 'click', ...pt, button: 'left' });
+      }
+      return;
+    }
     guardedPlayToggle();
   });
   els.rewindBtn.addEventListener('click', () => { if (sync.canControlPlayback()) player.seekBy(-10); });
@@ -1840,6 +2010,18 @@ function bindEvents() {
       return;
     }
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+    if (state.viewingLiveBrowser && sync.hasRemote()) {
+      if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        sync.sendBrowserRemoteInput({ kind: 'text', text: e.key });
+        return;
+      }
+      if (['Enter', 'Backspace', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape'].includes(e.key)) {
+        e.preventDefault();
+        sync.sendBrowserRemoteInput({ kind: 'key', key: e.key, keyCode: e.keyCode || 0 });
+        return;
+      }
+    }
     if (e.code === 'Space') { e.preventDefault(); guardedPlayToggle(); }
     else if (e.code === 'ArrowLeft') { e.preventDefault(); if (sync.canControlPlayback()) player.seekBy(-10); }
     else if (e.code === 'ArrowRight') { e.preventDefault(); if (sync.canControlPlayback()) player.seekBy(10); }
@@ -1952,6 +2134,9 @@ async function init() {
 
   bindEvents();
   setupNativeBrowserBridge();
+  try {
+    if (localStorage.getItem('maniflix_chat_locked') === '1') setChatLockState(true);
+  } catch {}
 
   // Fast 900ms parallel probe
   await Promise.all([probePcStorage(), refreshEngineHealth()]);

@@ -521,10 +521,11 @@ namespace ManiFlixDesktop
 
     internal class ManiFlixForm : Form
     {
-        private const string APP_VERSION = "1.4.0";
+        private const string APP_VERSION = "1.5.0";
         private const string GITHUB_RAW_BASE = "https://raw.githubusercontent.com/manipicchu/maniflix/main/";
         private const string VERSION_URL = GITHUB_RAW_BASE + "version.json";
-        private const string DEFAULT_BROWSER_URL = "https://www.google.com/";
+        private const string DEFAULT_BROWSER_URL = "https://filmmakinesi.to/";
+        private const string STAGE_WINDOW_TITLE = "ManiFlixStage";
         private const string CHROME_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
         // Exact/suffix domain ad & popunder blocklist (no substring false positives on normal domains!)
@@ -615,13 +616,24 @@ namespace ManiFlixDesktop
   }
 })();";
 
-        // Video event observer injected into top-level page AND cross-origin embed iframes!
+        // Video + Active Player Iframe + User Activity observer injected into top-level page & cross-origin embed iframes!
         private const string VIDEO_SYNC_INJECT_JS = @"
 (function(){
   if (window.__mfVideoSyncHooked) return;
   window.__mfVideoSyncHooked = true;
   window.__mfApplyingSync = false;
   var lastEmit = 0;
+  var lastActivityEmit = 0;
+  var lastIframeSrc = '';
+
+  function notifyUserActivity() {
+    var now = Date.now();
+    if (now - lastActivityEmit < 400) return;
+    lastActivityEmit = now;
+    try { window.chrome.webview.postMessage(JSON.stringify({ type: 'user_activity' })); } catch (e) {}
+  }
+  document.addEventListener('pointerdown', notifyUserActivity, true);
+  document.addEventListener('keydown', notifyUserActivity, true);
 
   function getMainVideo() {
     var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
@@ -641,7 +653,7 @@ namespace ManiFlixDesktop
 
   function emit(action, v) {
     if (window.__mfApplyingSync || !v || isAdPlaying()) return;
-    if (v.duration && v.duration < 5) return; // ignore tiny preview loops
+    if (v.duration && v.duration < 5) return;
     var now = Date.now();
     if (action === 'seeked' && now - lastEmit < 450) return;
     lastEmit = now;
@@ -663,19 +675,69 @@ namespace ManiFlixDesktop
     v.addEventListener('seeked', function(){ emit('seeked', v); });
   }
 
+  // Track primary movie player iframe src on top-level movie sites (e.g. filmmakinesi.to Part/Source switcher!)
+  function findMainPlayerIframe() {
+    if (window.top !== window.self) return null;
+    var frames = Array.prototype.slice.call(document.querySelectorAll('iframe'));
+    var best = null, bestArea = 0;
+    for (var i = 0; i < frames.length; i++) {
+      var f = frames[i];
+      var src = f.getAttribute('src') || f.src || '';
+      if (!/^https?:\/\//i.test(src)) continue;
+      if (/(doubleclick|googlesyndication|adsterra|popads|recaptcha|challenges\.cloudflare|disqus|facebook)/i.test(src)) continue;
+      var r = f.getBoundingClientRect();
+      var area = r.width * r.height;
+      if (r.width >= 260 && r.height >= 150 && area > bestArea) {
+        bestArea = area;
+        best = f;
+      }
+    }
+    return best;
+  }
+
+  function checkPlayerIframe() {
+    var f = findMainPlayerIframe();
+    if (!f) return;
+    var src = f.src || f.getAttribute('src') || '';
+    if (src && src !== lastIframeSrc) {
+      lastIframeSrc = src;
+      try { window.chrome.webview.postMessage(JSON.stringify({ type: 'iframe_src', src: src })); } catch (e) {}
+    }
+  }
+
+  window.__mfApplyIframeSrc = function(targetSrc) {
+    if (!targetSrc || window.top !== window.self) return;
+    var f = findMainPlayerIframe();
+    if (f && (f.src || '') !== targetSrc) {
+      lastIframeSrc = targetSrc;
+      f.src = targetSrc;
+    }
+  };
+
   document.addEventListener('DOMContentLoaded', function(){
     document.querySelectorAll('video').forEach(bindVideo);
+    checkPlayerIframe();
   });
+
   setInterval(function(){
     document.querySelectorAll('video').forEach(bindVideo);
-  }, 1500);
+    checkPlayerIframe();
+  }, 1600);
+
+  // Periodic 3-second playback heartbeat so friends who loaded slightly slower auto-catch-up & play!
+  setInterval(function(){
+    var v = getMainVideo();
+    if (v && !v.paused && !v.ended && !window.__mfApplyingSync && !isAdPlaying()) {
+      emit('heartbeat', v);
+    }
+  }, 3000);
 
   window.__mfSyncVideo = function(action, time, playing) {
     var v = getMainVideo();
     if (!v || isAdPlaying()) return;
     window.__mfApplyingSync = true;
     try {
-      if (typeof time === 'number' && isFinite(time) && Math.abs((v.currentTime || 0) - time) > 1.0) {
+      if (typeof time === 'number' && isFinite(time) && Math.abs((v.currentTime || 0) - time) > 1.2) {
         v.currentTime = time;
       }
       if (playing && v.paused) {
@@ -690,10 +752,10 @@ namespace ManiFlixDesktop
 })();";
 
         private readonly WebView2 webView;
-        private readonly Panel browserPanel;
         private readonly Panel browserToolbar;
         private readonly TextBox urlBox;
         private readonly Button btnAdBlock;
+        private readonly Form browserStageForm;
         private readonly WebView2 browserView;
         private readonly Label updateOverlayLabel;
         private readonly ToolTip sharedTip;
@@ -712,13 +774,15 @@ namespace ManiFlixDesktop
         private Rectangle prevBounds;
         private bool isFullscreen = false;
         private bool isBrowserFullscreen = false;
-        private Rectangle savedBrowserPanelBounds;
+        private Rectangle currentStageClientRect;
+        private bool browserOverlayVisible = true;
 
         private bool browserInitialized = false;
         private bool browserInitializing = false;
         private bool browserOpen = false;
         private string pendingBrowserUrl = null;
         private DateTime suppressNavEchoUntil = DateTime.MinValue;
+        private DateTime lastBrowserUserInputAt = DateTime.MinValue;
         private string lastReportedBrowserUrl = "";
 
         private bool adBlockEnabled = true;
@@ -755,15 +819,9 @@ namespace ManiFlixDesktop
                 DefaultBackgroundColor = Color.FromArgb(12, 12, 11)
             };
 
-            browserPanel = new Panel
-            {
-                Visible = false,
-                BackColor = Color.FromArgb(16, 16, 15)
-            };
-
             browserToolbar = new Panel
             {
-                Dock = DockStyle.Top,
+                Visible = false,
                 Height = 40,
                 BackColor = Color.FromArgb(20, 20, 18),
                 Padding = new Padding(6, 5, 6, 5)
@@ -772,11 +830,11 @@ namespace ManiFlixDesktop
             var btnBack = CreateNavButton("\u2190", "Geri", 32);
             var btnFwd = CreateNavButton("\u2192", "İleri", 32);
             var btnReload = CreateNavButton("\u21BB", "Yenile", 32);
-            btnAdBlock = CreateNavButton("AdBlock", "Reklam engelleyiciyi aç/kapat", 96);
+            btnAdBlock = CreateNavButton("AdBlock", "Reklam engelleyiciyi aç/kapat", 92);
             btnAdBlock.BackColor = Color.FromArgb(26, 74, 48);
             btnAdBlock.ForeColor = Color.FromArgb(166, 244, 197);
-            var btnGoogle = CreateNavButton("Google", "Google ana sayfa", 64);
-            var btnClose = CreateNavButton("Kapat", "Tarayıcıyı kapat", 62);
+            var btnHome = CreateNavButton("Ana Sayfa", "FilmMakinesi ana sayfa", 76);
+            var btnClose = CreateNavButton("Kapat", "Canlı tarayıcıyı kapat", 58);
             btnClose.BackColor = Color.FromArgb(175, 30, 36);
             btnClose.ForeColor = Color.White;
 
@@ -789,11 +847,11 @@ namespace ManiFlixDesktop
                 Text = DEFAULT_BROWSER_URL
             };
 
-            btnBack.Click += (s, e) => { if (browserView.CoreWebView2 != null && browserView.CoreWebView2.CanGoBack) browserView.CoreWebView2.GoBack(); };
-            btnFwd.Click += (s, e) => { if (browserView.CoreWebView2 != null && browserView.CoreWebView2.CanGoForward) browserView.CoreWebView2.GoForward(); };
+            btnBack.Click += (s, e) => { lastBrowserUserInputAt = DateTime.UtcNow; if (browserView.CoreWebView2 != null && browserView.CoreWebView2.CanGoBack) browserView.CoreWebView2.GoBack(); };
+            btnFwd.Click += (s, e) => { lastBrowserUserInputAt = DateTime.UtcNow; if (browserView.CoreWebView2 != null && browserView.CoreWebView2.CanGoForward) browserView.CoreWebView2.GoForward(); };
             btnReload.Click += (s, e) => { if (browserView.CoreWebView2 != null) browserView.CoreWebView2.Reload(); };
             btnAdBlock.Click += (s, e) => ToggleAdBlockAsync();
-            btnGoogle.Click += (s, e) => NavigateBrowser(DEFAULT_BROWSER_URL, false);
+            btnHome.Click += (s, e) => { lastBrowserUserInputAt = DateTime.UtcNow; NavigateBrowser(DEFAULT_BROWSER_URL, false); };
             btnClose.Click += (s, e) => CloseBrowser(true);
 
             urlBox.KeyDown += (s, e) =>
@@ -801,6 +859,7 @@ namespace ManiFlixDesktop
                 if (e.KeyCode == Keys.Enter)
                 {
                     e.SuppressKeyPress = true;
+                    lastBrowserUserInputAt = DateTime.UtcNow;
                     NavigateBrowser(NormalizeUserInputToUrl(urlBox.Text), false);
                 }
             };
@@ -810,7 +869,7 @@ namespace ManiFlixDesktop
             browserToolbar.Controls.Add(btnReload);
             browserToolbar.Controls.Add(urlBox);
             browserToolbar.Controls.Add(btnAdBlock);
-            browserToolbar.Controls.Add(btnGoogle);
+            browserToolbar.Controls.Add(btnHome);
             browserToolbar.Controls.Add(btnClose);
 
             Action layoutToolbar = () =>
@@ -823,9 +882,9 @@ namespace ManiFlixDesktop
                 btnReload.SetBounds(x, y, 32, h); x += 38;
 
                 int rightX = browserToolbar.ClientSize.Width - 6;
-                btnClose.SetBounds(rightX - 62, y, 62, h); rightX -= 68;
-                btnGoogle.SetBounds(rightX - 64, y, 64, h); rightX -= 70;
-                btnAdBlock.SetBounds(rightX - 96, y, 96, h); rightX -= 102;
+                btnClose.SetBounds(rightX - 58, y, 58, h); rightX -= 64;
+                btnHome.SetBounds(rightX - 76, y, 76, h); rightX -= 82;
+                btnAdBlock.SetBounds(rightX - 92, y, 92, h); rightX -= 98;
 
                 int urlW = Math.Max(120, rightX - x);
                 urlBox.SetBounds(x, y + 1, urlW, h - 2);
@@ -833,14 +892,23 @@ namespace ManiFlixDesktop
             browserToolbar.Resize += (s, e) => layoutToolbar();
             layoutToolbar();
 
+            // Dedicated borderless owned window containing ONLY the clean webpage viewport ("ManiFlixStage")
+            // so WebRTC getDisplayMedia captures ONLY the movie browser with ZERO chat/topbar hall-of-mirrors!
+            browserStageForm = new Form
+            {
+                Text = STAGE_WINDOW_TITLE,
+                FormBorderStyle = FormBorderStyle.None,
+                ShowInTaskbar = false,
+                StartPosition = FormStartPosition.Manual,
+                BackColor = Color.FromArgb(16, 16, 15),
+                Owner = this
+            };
             browserView = new WebView2
             {
                 Dock = DockStyle.Fill,
                 DefaultBackgroundColor = Color.FromArgb(16, 16, 15)
             };
-
-            browserPanel.Controls.Add(browserView);
-            browserPanel.Controls.Add(browserToolbar);
+            browserStageForm.Controls.Add(browserView);
 
             updateOverlayLabel = new Label
             {
@@ -854,12 +922,14 @@ namespace ManiFlixDesktop
             };
 
             Controls.Add(webView);
-            Controls.Add(browserPanel);
+            Controls.Add(browserToolbar);
             Controls.Add(updateOverlayLabel);
-            browserPanel.BringToFront();
+            browserToolbar.BringToFront();
             updateOverlayLabel.BringToFront();
 
             HandleCreated += (s, e) => NativeMethods.EnableDarkTitleBar(Handle);
+            LocationChanged += (s, e) => SyncStageWindowPosition();
+            SizeChanged += (s, e) => SyncStageWindowPosition();
             Load += async (s, e) => await InitializeAppAsync();
             FormClosed += (s, e) => ShutdownCleanup();
         }
@@ -919,8 +989,11 @@ namespace ManiFlixDesktop
                 string userDataDir = Path.Combine(localDataRoot, "WebView2");
                 Directory.CreateDirectory(userDataDir);
 
+                // Auto-select ONLY the clean borderless ManiFlixStage window with per-window audio for zero-picker 1080p Hyperbeam mirror!
                 var envOptions = new CoreWebView2EnvironmentOptions(
-                    "--autoplay-policy=no-user-gesture-required --disk-cache-size=52428800 --media-cache-size=1"
+                    "--autoplay-policy=no-user-gesture-required --disk-cache-size=52428800 --media-cache-size=1 " +
+                    "--auto-select-desktop-capture-source=" + STAGE_WINDOW_TITLE + " " +
+                    "--enable-features=ApplicationAudioCaptureWin,WebRtcHideLocalIpsWithMdns"
                 );
                 var env = await CoreWebView2Environment.CreateAsync(null, userDataDir, envOptions);
                 await webView.EnsureCoreWebView2Async(env);
@@ -933,6 +1006,12 @@ namespace ManiFlixDesktop
                 settings.IsZoomControlEnabled = false;
                 settings.AreDevToolsEnabled = false;
                 settings.IsSwipeNavigationEnabled = false;
+
+                webView.CoreWebView2.ScreenCaptureStarting += (sender, args) =>
+                {
+                    args.Cancel = false;
+                    args.Handled = true;
+                };
 
                 webView.CoreWebView2.ContainsFullScreenElementChanged += (sender, args) =>
                 {
@@ -1242,15 +1321,38 @@ namespace ManiFlixDesktop
             else if (msgType == "browser_set_visible")
             {
                 bool vis = ExtractJsonBool(raw, "visible");
+                browserOverlayVisible = vis;
                 if (browserOpen && !isBrowserFullscreen)
                 {
-                    browserPanel.Visible = vis;
-                    if (vis) browserPanel.BringToFront();
+                    browserToolbar.Visible = vis;
+                    browserStageForm.Visible = vis;
+                    if (vis)
+                    {
+                        browserToolbar.BringToFront();
+                        SyncStageWindowPosition();
+                    }
                 }
             }
             else if (msgType == "browser_close")
             {
                 CloseBrowser(false);
+            }
+            else if (msgType == "browser_remote_input")
+            {
+                DispatchRemoteBrowserInput(raw);
+            }
+            else if (msgType == "browser_remote_nav")
+            {
+                string action = ExtractJsonString(raw, "action");
+                string url = ExtractJsonString(raw, "url");
+                if (browserOpen && browserInitialized && browserView.CoreWebView2 != null)
+                {
+                    if (action == "back" && browserView.CoreWebView2.CanGoBack) browserView.CoreWebView2.GoBack();
+                    else if (action == "forward" && browserView.CoreWebView2.CanGoForward) browserView.CoreWebView2.GoForward();
+                    else if (action == "reload") browserView.CoreWebView2.Reload();
+                    else if (action == "home") NavigateBrowser(DEFAULT_BROWSER_URL, false);
+                    else if (action == "goto" && !string.IsNullOrEmpty(url)) NavigateBrowser(NormalizeUserInputToUrl(url), false);
+                }
             }
             else if (msgType == "browser_video_sync")
             {
@@ -1259,6 +1361,45 @@ namespace ManiFlixDesktop
                 bool playing = ExtractJsonBool(raw, "playing");
                 ApplyBrowserVideoSync(action, time, playing);
             }
+            else if (msgType == "browser_iframe_sync")
+            {
+                string src = ExtractJsonString(raw, "src");
+                if (!string.IsNullOrEmpty(src) && browserOpen && browserInitialized && browserView.CoreWebView2 != null)
+                {
+                    try { browserView.CoreWebView2.ExecuteScriptAsync("if(window.__mfApplyIframeSrc) window.__mfApplyIframeSrc(" + JsonQuote(src) + ");"); }
+                    catch { }
+                }
+            }
+        }
+
+        private void SyncStageWindowPosition()
+        {
+            if (!browserOpen) return;
+            if (WindowState == FormWindowState.Minimized)
+            {
+                if (browserStageForm.Visible) browserStageForm.Visible = false;
+                return;
+            }
+            if (isBrowserFullscreen)
+            {
+                browserStageForm.Bounds = Screen.FromControl(this).Bounds;
+                if (!browserStageForm.Visible) browserStageForm.Show(this);
+                return;
+            }
+            if (!browserOverlayVisible) return;
+
+            int tbH = 40;
+            Rectangle r = currentStageClientRect;
+            if (r.Width < 100 || r.Height < 100)
+                r = new Rectangle(0, 46, Math.Max(400, ClientSize.Width - 272), Math.Max(300, ClientSize.Height - 116));
+
+            browserToolbar.SetBounds(r.X, r.Y, r.Width, tbH);
+            browserToolbar.Visible = true;
+            browserToolbar.BringToFront();
+
+            Point screenPos = PointToScreen(new Point(r.X, r.Y + tbH));
+            browserStageForm.Bounds = new Rectangle(screenPos.X, screenPos.Y, Math.Max(200, r.Width), Math.Max(140, r.Height - tbH));
+            if (!browserStageForm.Visible) browserStageForm.Show(this);
         }
 
         private void ApplyBoundsFromJson(string raw)
@@ -1279,21 +1420,81 @@ namespace ManiFlixDesktop
             int py = Math.Max(0, (int)Math.Round(y * sy));
             int pw = Math.Max(200, (int)Math.Round(w * sx));
             int ph = Math.Max(160, (int)Math.Round(h * sy));
-            browserPanel.SetBounds(px, py, pw, ph);
-            savedBrowserPanelBounds = browserPanel.Bounds;
+            currentStageClientRect = new Rectangle(px, py, pw, ph);
+            SyncStageWindowPosition();
+        }
+
+        // Virtual Hyperbeam remote mouse/wheel/keyboard injection via Chrome DevTools Protocol (never moves host's real cursor!)
+        private async void DispatchRemoteBrowserInput(string raw)
+        {
+            if (!browserOpen || !browserInitialized || browserView.CoreWebView2 == null) return;
+            string kind = ExtractJsonString(raw, "kind");
+            double nx = ExtractJsonDouble(raw, "nx", -1);
+            double ny = ExtractJsonDouble(raw, "ny", -1);
+            double px = Math.Max(0, Math.Min(browserView.Width - 1, nx * browserView.Width));
+            double py = Math.Max(0, Math.Min(browserView.Height - 1, ny * browserView.Height));
+
+            try
+            {
+                if (kind == "move" && nx >= 0 && ny >= 0)
+                {
+                    string p = string.Format(CultureInfo.InvariantCulture,
+                        "{{\"type\":\"mouseMoved\",\"x\":{0:0.##},\"y\":{1:0.##},\"button\":\"none\"}}", px, py);
+                    await browserView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", p);
+                }
+                else if ((kind == "click" || kind == "dblclick") && nx >= 0 && ny >= 0)
+                {
+                    int clicks = kind == "dblclick" ? 2 : 1;
+                    string btn = ExtractJsonString(raw, "button") == "right" ? "right" : "left";
+                    string pMove = string.Format(CultureInfo.InvariantCulture,
+                        "{{\"type\":\"mouseMoved\",\"x\":{0:0.##},\"y\":{1:0.##},\"button\":\"none\"}}", px, py);
+                    string pDown = string.Format(CultureInfo.InvariantCulture,
+                        "{{\"type\":\"mousePressed\",\"x\":{0:0.##},\"y\":{1:0.##},\"button\":{2},\"clickCount\":{3}}}", px, py, JsonQuote(btn), clicks);
+                    string pUp = string.Format(CultureInfo.InvariantCulture,
+                        "{{\"type\":\"mouseReleased\",\"x\":{0:0.##},\"y\":{1:0.##},\"button\":{2},\"clickCount\":{3}}}", px, py, JsonQuote(btn), clicks);
+                    await browserView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", pMove);
+                    await browserView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", pDown);
+                    await browserView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", pUp);
+                }
+                else if (kind == "wheel" && nx >= 0 && ny >= 0)
+                {
+                    double dy = ExtractJsonDouble(raw, "deltaY", 0);
+                    string p = string.Format(CultureInfo.InvariantCulture,
+                        "{{\"type\":\"mouseWheel\",\"x\":{0:0.##},\"y\":{1:0.##},\"deltaX\":0,\"deltaY\":{2:0.##}}}", px, py, dy);
+                    await browserView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", p);
+                }
+                else if (kind == "text")
+                {
+                    string txt = ExtractJsonString(raw, "text");
+                    if (!string.IsNullOrEmpty(txt))
+                    {
+                        await browserView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.insertText", "{\"text\":" + JsonQuote(txt) + "}");
+                    }
+                }
+                else if (kind == "key")
+                {
+                    string key = ExtractJsonString(raw, "key");
+                    int vk = (int)ExtractJsonDouble(raw, "keyCode", 0);
+                    if (!string.IsNullOrEmpty(key))
+                    {
+                        string pDown = string.Format(CultureInfo.InvariantCulture,
+                            "{{\"type\":\"rawKeyDown\",\"key\":{0},\"windowsVirtualKeyCode\":{1}}}", JsonQuote(key), vk);
+                        string pUp = string.Format(CultureInfo.InvariantCulture,
+                            "{{\"type\":\"keyUp\",\"key\":{0},\"windowsVirtualKeyCode\":{1}}}", JsonQuote(key), vk);
+                        await browserView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", pDown);
+                        await browserView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", pUp);
+                    }
+                }
+            }
+            catch { }
         }
 
         private async void OpenOrNavigateBrowserAsync(string url, bool fromRemote)
         {
             string target = NormalizeUserInputToUrl(url);
             browserOpen = true;
-            if (browserPanel.Width < 100 || browserPanel.Height < 100)
-            {
-                browserPanel.SetBounds(0, 50, Math.Max(400, ClientSize.Width - 350), Math.Max(300, ClientSize.Height - 120));
-                savedBrowserPanelBounds = browserPanel.Bounds;
-            }
-            browserPanel.Visible = true;
-            browserPanel.BringToFront();
+            browserOverlayVisible = true;
+            SyncStageWindowPosition();
 
             if (!browserInitialized)
             {
@@ -1399,25 +1600,21 @@ namespace ManiFlixDesktop
                         browserView.CoreWebView2.Navigate(targetUri);
                     };
 
-                    // TRUE edge-to-edge fullscreen when user fullscreens a video inside the built-in browser!
+                    // TRUE edge-to-edge fullscreen when user fullscreens a video inside ManiFlixStage!
                     browserView.CoreWebView2.ContainsFullScreenElementChanged += (sender, args) =>
                     {
                         if (browserView.CoreWebView2.ContainsFullScreenElement)
                         {
                             isBrowserFullscreen = true;
-                            savedBrowserPanelBounds = browserPanel.Bounds;
-                            EnterFullscreen();
                             browserToolbar.Visible = false;
-                            browserPanel.Bounds = ClientRectangle;
-                            browserPanel.BringToFront();
+                            browserStageForm.TopMost = true;
+                            browserStageForm.Bounds = Screen.FromControl(this).Bounds;
                         }
                         else
                         {
                             isBrowserFullscreen = false;
-                            browserToolbar.Visible = true;
-                            ExitFullscreen();
-                            if (savedBrowserPanelBounds.Width > 100 && savedBrowserPanelBounds.Height > 100)
-                                browserPanel.Bounds = savedBrowserPanelBounds;
+                            browserStageForm.TopMost = false;
+                            SyncStageWindowPosition();
                             PostJsonToMainUi("{\"type\":\"browser_resync_bounds\"}");
                         }
                     };
@@ -1430,7 +1627,8 @@ namespace ManiFlixDesktop
                         if (DateTime.UtcNow < suppressNavEchoUntil) return;
                         if (string.Equals(cur, lastReportedBrowserUrl, StringComparison.Ordinal)) return;
                         lastReportedBrowserUrl = cur;
-                        PostJsonToMainUi("{\"type\":\"browser_navigated\",\"url\":" + JsonQuote(cur) + "}");
+                        bool userInit = (DateTime.UtcNow - lastBrowserUserInputAt).TotalSeconds < 6.0;
+                        PostJsonToMainUi("{\"type\":\"browser_navigated\",\"url\":" + JsonQuote(cur) + ",\"userInitiated\":" + (userInit ? "true" : "false") + "}");
                     };
 
                     browserView.CoreWebView2.WebMessageReceived += (sender, args) =>
@@ -1445,6 +1643,7 @@ namespace ManiFlixDesktop
                         urlBox.Text = pendingBrowserUrl;
                         lastReportedBrowserUrl = pendingBrowserUrl;
                         browserView.CoreWebView2.Navigate(pendingBrowserUrl);
+                        PostJsonToMainUi("{\"type\":\"browser_stage_ready\"}");
                     }
                 }
                 catch (Exception ex)
@@ -1456,6 +1655,7 @@ namespace ManiFlixDesktop
             }
 
             NavigateBrowser(target, fromRemote);
+            PostJsonToMainUi("{\"type\":\"browser_stage_ready\"}");
         }
 
         private void ForwardBrowserVideoMessage(string msg)
@@ -1463,7 +1663,22 @@ namespace ManiFlixDesktop
             try
             {
                 if (string.IsNullOrEmpty(msg)) return;
-                if (ExtractJsonString(msg, "type") != "video_event") return;
+                string mtype = ExtractJsonString(msg, "type");
+                if (mtype == "user_activity")
+                {
+                    lastBrowserUserInputAt = DateTime.UtcNow;
+                    return;
+                }
+                if (mtype == "iframe_src")
+                {
+                    string src = ExtractJsonString(msg, "src");
+                    if (!string.IsNullOrEmpty(src) && DateTime.UtcNow >= suppressNavEchoUntil)
+                    {
+                        PostJsonToMainUi("{\"type\":\"browser_iframe_changed\",\"src\":" + JsonQuote(src) + "}");
+                    }
+                    return;
+                }
+                if (mtype != "video_event") return;
                 string act = ExtractJsonString(msg, "action");
                 double t = ExtractJsonDouble(msg, "time", 0);
                 bool playing = ExtractJsonBool(msg, "playing");
@@ -1493,14 +1708,11 @@ namespace ManiFlixDesktop
 
         private void CloseBrowser(bool notifyMainUi)
         {
-            if (isBrowserFullscreen)
-            {
-                isBrowserFullscreen = false;
-                browserToolbar.Visible = true;
-                ExitFullscreen();
-            }
+            isBrowserFullscreen = false;
+            browserStageForm.TopMost = false;
             browserOpen = false;
-            browserPanel.Visible = false;
+            browserToolbar.Visible = false;
+            browserStageForm.Visible = false;
             lastReportedBrowserUrl = "";
             if (browserInitialized && browserView.CoreWebView2 != null)
             {
@@ -1882,6 +2094,7 @@ namespace ManiFlixDesktop
             try { if (embeddedProxyServer != null) embeddedProxyServer.Stop(); } catch { }
             try { if (sharedTip != null) sharedTip.Dispose(); } catch { }
             try { if (browserView != null) browserView.Dispose(); } catch { }
+            try { if (browserStageForm != null) browserStageForm.Dispose(); } catch { }
             try { if (webView != null) webView.Dispose(); } catch { }
             KillProcessTree(bridgeProc);
             KillProcessTree(stremioProc);
